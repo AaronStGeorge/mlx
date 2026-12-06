@@ -13,6 +13,10 @@
 
 include(CMakeFindDependencyMacro)
 
+if(@MLX_BUILD_HRX@)
+    find_dependency(hrx CONFIG)
+endif()
+
 if(WIN32 AND @MLX_BUILD_CPU@ AND NOT TARGET MLX::OpenBLAS)
     add_library(MLX::OpenBLAS UNKNOWN IMPORTED)
     set_target_properties(MLX::OpenBLAS PROPERTIES

@@ -1,0 +1,23 @@
+kernel.def export("add_f32") @add_f32(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%a: buffer, %b: buffer, %out: buffer, %count: i32) {
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %width = kernel.workgroup.size<x> : index
+  %i = index.madd %group, %width, %lane : index
+  %n = index.cast %count : i32 to index
+  %in_bounds = index.cmp ult, %i, %n : index
+  %zero = index.constant 0 : offset
+  %av = buffer.view %a[%zero] : buffer -> view<[%n]xf32>
+  %bv = buffer.view %b[%zero] : buffer -> view<[%n]xf32>
+  %ov = buffer.view %out[%zero] : buffer -> view<[%n]xf32>
+  scf.if %in_bounds {
+    %x = view.load %av[%i] : view<[%n]xf32> -> f32
+    %y = view.load %bv[%i] : view<[%n]xf32> -> f32
+    %sum = scalar.addf %x, %y : f32
+    view.store %sum, %ov[%i] : f32, view<[%n]xf32>
+  }
+  kernel.return
+}

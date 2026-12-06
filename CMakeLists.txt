@@ -36,6 +36,7 @@ option(MLX_BUILD_PYTHON_BINDINGS "Build python bindings for mlx" OFF)
 option(MLX_BUILD_METAL "Build metal backend" ON)
 option(MLX_BUILD_CPU "Build cpu backend" ON)
 option(MLX_BUILD_CUDA "Build cuda backend" OFF)
+option(MLX_BUILD_HRX "Build the HRX backend for AMD gfx1151" OFF)
 option(MLX_METAL_DEBUG "Enhance metal debug workflow" OFF)
 option(MLX_ENABLE_X64_MAC "Enable building for x64 macOS" OFF)
 option(MLX_BUILD_GGUF "Include support for GGUF format" ON)
@@ -75,6 +76,10 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
   # Enable the Metal backend by default on iOS; the caller selects the SDK.
 else()
   set(MLX_BUILD_METAL OFF)
+endif()
+
+if(MLX_BUILD_HRX AND (MLX_BUILD_METAL OR MLX_BUILD_CUDA))
+  message(FATAL_ERROR "HRX requires MLX_BUILD_METAL=OFF and MLX_BUILD_CUDA=OFF")
 endif()
 
 if(MLX_USE_CCACHE)
