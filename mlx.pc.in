@@ -30,6 +30,10 @@ if(@MLX_BUILD_CUDA@)
     unset(_MLX_SAVED_CMAKE_MODULE_PATH)
 endif()
 
+if(@MLX_BUILD_HRX@ AND NOT @BUILD_SHARED_LIBS@)
+    find_dependency(hrx CONFIG)
+endif()
+
 include(@PACKAGE_MLX_CMAKE_INSTALL_MODULE_DIR@/MLXTargets.cmake)
 include(@PACKAGE_MLX_CMAKE_INSTALL_MODULE_DIR@/extension.cmake)
 

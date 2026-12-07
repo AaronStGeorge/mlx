@@ -329,7 +329,11 @@ array load(std::shared_ptr<io::Reader> in_stream, StreamOrDevice s) {
     throw std::runtime_error("[load] Failed to open " + in_stream->label());
   }
 
+#ifdef MLX_BUILD_HRX
+  auto stream = to_stream(s);
+#else
   auto stream = cu::is_available() ? to_stream(s) : to_stream(s, Device::cpu);
+#endif
 
   ////////////////////////////////////////////////////////
   // Read header and prepare array details

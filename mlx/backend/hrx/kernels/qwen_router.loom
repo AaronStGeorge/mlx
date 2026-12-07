@@ -1,0 +1,595 @@
+// Each entry fixes the storage format (0 = f32, 1 = f16, 2 = bf16).
+// Routing arithmetic accumulates in f32. Gather copies the stored bits.
+func.def inline @unsigned_index(%value: i32) -> (index) {
+  %wide = scalar.extui %value : i32 to i64
+  %position = index.cast %wide : i64 to index
+  func.return %position : index
+}
+
+// The host bounds the physical grid. The loop covers the full u32 element count.
+func.def inline @element_range(%count: i32) -> (index, index, index) {
+  %start = kernel.workitem.dispatch.id<x> : index
+  %groups = kernel.workgroup.count<x> : index
+  %width = kernel.workgroup.size<x> : index
+  %step = index.mul %groups, %width : index
+  %n = func.call @unsigned_index(%count) : (i32) -> (index)
+  func.return %start, %n, %step : index, index, index
+}
+
+func.def inline @coordinates(%linear: i32, %width: i32) -> (i64, i64) {
+  %quotient = scalar.divui %linear, %width : i32
+  %remainder = scalar.remui %linear, %width : i32
+  %row = scalar.extui %quotient : i32 to i64
+  %column = scalar.extui %remainder : i32 to i64
+  func.return %row, %column : i64, i64
+}
+
+// MLX strides are u32 elements. A row offset can exceed that range.
+func.def inline @strided_position(%row: i64, %col: i64, %row_stride: i32, %col_stride: i32) -> (i64) {
+  %rows = scalar.extui %row_stride : i32 to i64
+  %cols = scalar.extui %col_stride : i32 to i64
+  %row_base = scalar.muli %row, %rows : i64
+  %within = scalar.muli %col, %cols : i64
+  %position = scalar.addi %row_base, %within : i64
+  func.return %position : i64
+}
+
+func.def inline @byte_offset(%position: i64, %bytes: i64) -> (offset) {
+  %scaled = scalar.muli %position, %bytes : i64
+  %bounded = scalar.assume %scaled [range(%scaled, 0, 9223372036854775807)] : i64
+  %address = index.cast %bounded : i64 to offset
+  func.return %address : offset
+}
+
+func.def inline @load_score(%data: buffer, %position: i64, %format: i32) -> (f32) {
+  %f32_format = scalar.constant 0 : i32
+  %is_f32 = scalar.cmpi eq, %format, %f32_format : i32
+  %value = scf.if %is_f32 -> (f32) {
+    %bytes = scalar.constant 4 : i64
+    %address = func.call @byte_offset(%position, %bytes) : (i64, i64) -> (offset)
+    %slot = buffer.view %data[%address] : buffer -> view<1xf32>
+    %single = view.load %slot[0] : view<1xf32> -> f32
+    scf.yield %single : f32
+  } else {
+    %bytes = scalar.constant 2 : i64
+    %address = func.call @byte_offset(%position, %bytes) : (i64, i64) -> (offset)
+    %f16_format = scalar.constant 1 : i32
+    %is_f16 = scalar.cmpi eq, %format, %f16_format : i32
+    %extended = scf.if %is_f16 -> (f32) {
+      %slot = buffer.view %data[%address] : buffer -> view<1xf16>
+      %half = view.load %slot[0] : view<1xf16> -> f16
+      %single = scalar.extf %half : f16 to f32
+      scf.yield %single : f32
+    } else {
+      %slot = buffer.view %data[%address] : buffer -> view<1xbf16>
+      %bfloat = view.load %slot[0] : view<1xbf16> -> bf16
+      %single = scalar.extf %bfloat : bf16 to f32
+      scf.yield %single : f32
+    }
+    scf.yield %extended : f32
+  }
+  func.return %value : f32
+}
+
+func.def inline @store_score(%value: f32, %data: buffer, %position: i64, %format: i32) {
+  %f32_format = scalar.constant 0 : i32
+  %is_f32 = scalar.cmpi eq, %format, %f32_format : i32
+  scf.if %is_f32 {
+    %bytes = scalar.constant 4 : i64
+    %address = func.call @byte_offset(%position, %bytes) : (i64, i64) -> (offset)
+    %slot = buffer.view %data[%address] : buffer -> view<1xf32>
+    view.store %value, %slot[0] : f32, view<1xf32>
+  } else {
+    %bytes = scalar.constant 2 : i64
+    %address = func.call @byte_offset(%position, %bytes) : (i64, i64) -> (offset)
+    %f16_format = scalar.constant 1 : i32
+    %is_f16 = scalar.cmpi eq, %format, %f16_format : i32
+    scf.if %is_f16 {
+      %slot = buffer.view %data[%address] : buffer -> view<1xf16>
+      %half = scalar.fptrunc %value : f32 to f16
+      view.store %half, %slot[0] : f16, view<1xf16>
+    } else {
+      %slot = buffer.view %data[%address] : buffer -> view<1xbf16>
+      %bfloat = scalar.fptrunc %value : f32 to bf16
+      view.store %bfloat, %slot[0] : bf16, view<1xbf16>
+    }
+  }
+  func.return
+}
+
+func.def inline @load_index(%data: buffer, %position: i64) -> (i32) {
+  %bytes = scalar.constant 4 : i64
+  %address = func.call @byte_offset(%position, %bytes) : (i64, i64) -> (offset)
+  %slot = buffer.view %data[%address] : buffer -> view<1xi32>
+  %value = view.load %slot[0] : view<1xi32> -> i32
+  func.return %value : i32
+}
+
+func.def inline @store_index(%value: i32, %data: buffer, %position: i64) {
+  %bytes = scalar.constant 4 : i64
+  %address = func.call @byte_offset(%position, %bytes) : (i64, i64) -> (offset)
+  %slot = buffer.view %data[%address] : buffer -> view<1xi32>
+  view.store %value, %slot[0] : i32, view<1xi32>
+  func.return
+}
+
+// Merge signed zero and put all NaNs after positive infinity.
+func.def inline @sort_key(%value: f32) -> (i32) {
+  %zero = scalar.constant 0 : i32
+  %sign = scalar.constant -2147483648 : i32
+  %magnitude_mask = scalar.constant 2147483647 : i32
+  %infinity = scalar.constant 2139095040 : i32
+  %last = scalar.constant -1 : i32
+  %raw = scalar.bitcast %value : f32 to i32
+  %magnitude = scalar.andi %raw, %magnitude_mask : i32
+  %is_zero = scalar.cmpi eq, %magnitude, %zero : i32
+  %bits = scf.select %is_zero, %zero, %raw : i32
+  %negative = scalar.cmpi slt, %bits, %zero : i32
+  %flip = scf.select %negative, %last, %sign : i32
+  %ordered = scalar.xori %bits, %flip : i32
+  %nan = scalar.cmpi ugt, %magnitude, %infinity : i32
+  %key = scf.select %nan, %last, %ordered : i32
+  func.return %key : i32
+}
+
+func.def inline @exp_delta(%value: f32, %maximum: f32) -> (f32) {
+  %delta = scalar.subf %value, %maximum : f32
+  %log2e = scalar.constant 1.4426950408889634 : f32
+  %scaled = scalar.mulf %delta, %log2e : f32
+  %result = scalar.exp2f<afn> %scaled : f32
+  func.return %result : f32
+}
+
+// The descending butterfly preserves the per-lane order of f32 additions.
+func.def inline @wave_reduce(%value: f32, %maximum: i1) -> (f32) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %stages = index.constant 5 : index
+  %half_wave = scalar.constant 16 : i32
+  %width = scalar.constant 32 : i32
+  %reduced = scf.for %stage = [%zero to %stages step %one](%current = %value : f32) -> (f32) unroll {
+    %shift = index.cast %stage : index to i32
+    %distance = scalar.shrui %half_wave, %shift : i32
+    %peer, %valid = kernel.subgroup.shuffle<xor> %current, %distance, %width : f32, i32, i32
+    %next = scf.if %maximum -> (f32) {
+      %higher = scalar.maxnumf %current, %peer : f32
+      scf.yield %higher : f32
+    } else {
+      %sum = scalar.addf %current, %peer : f32
+      scf.yield %sum : f32
+    }
+    scf.yield %next : f32
+  }
+  func.return %reduced : f32
+}
+
+func.def inline @softmax_row(%x: buffer, %out: buffer, %columns: i32, %format: i32) {
+  %row = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %width = index.constant 32 : index
+  %cols = func.call @unsigned_index(%columns) : (i32) -> (index)
+  %row32 = index.cast %row : index to i32
+  %row64 = scalar.extui %row32 : i32 to i64
+  %cols64 = scalar.extui %columns : i32 to i64
+  %base = scalar.muli %row64, %cols64 : i64
+  %minus_inf = scalar.constant -inf : f32
+  %lane_max = scf.for %col = [%lane to %cols step %width](%best = %minus_inf : f32) -> (f32) {
+    %col32 = index.cast %col : index to i32
+    %col64 = scalar.extui %col32 : i32 to i64
+    %i = scalar.addi %base, %col64 : i64
+    %value = func.call @load_score(%x, %i, %format) : (buffer, i64, i32) -> (f32)
+    %next = scalar.maxnumf %best, %value : f32
+    scf.yield %next : f32
+  }
+  %take_max = scalar.constant true : i1
+  %maximum = func.call @wave_reduce(%lane_max, %take_max) : (f32, i1) -> (f32)
+  %zero = scalar.constant 0.0 : f32
+  %lane_sum = scf.for %col = [%lane to %cols step %width](%sum = %zero : f32) -> (f32) {
+    %col32 = index.cast %col : index to i32
+    %col64 = scalar.extui %col32 : i32 to i64
+    %i = scalar.addi %base, %col64 : i64
+    %value = func.call @load_score(%x, %i, %format) : (buffer, i64, i32) -> (f32)
+    %weight = func.call @exp_delta(%value, %maximum) : (f32, f32) -> (f32)
+    %next = scalar.addf %sum, %weight : f32
+    scf.yield %next : f32
+  }
+  %take_sum = scalar.constant false : i1
+  %total = func.call @wave_reduce(%lane_sum, %take_sum) : (f32, i1) -> (f32)
+  %one = scalar.constant 1.0 : f32
+  %scale = scalar.divf %one, %total : f32
+  scf.for %col = [%lane to %cols step %width] {
+    %col32 = index.cast %col : index to i32
+    %col64 = scalar.extui %col32 : i32 to i64
+    %i = scalar.addi %base, %col64 : i64
+    %value = func.call @load_score(%x, %i, %format) : (buffer, i64, i32) -> (f32)
+    %weight = func.call @exp_delta(%value, %maximum) : (f32, f32) -> (f32)
+    %normalized = scalar.mulf %weight, %scale : f32
+    func.call @store_score(%normalized, %out, %i, %format) : (f32, buffer, i64, i32)
+  }
+  func.return
+}
+
+// Float keys use the same ordering as ArgPartition. Integer keys retain all 32 bits.
+func.def inline @sort_key_at(%x: buffer, %position: i64, %format: i32) -> (i32) {
+  %unsigned = scalar.constant 3 : i32
+  %integer = scalar.cmpi uge, %format, %unsigned : i32
+  %key = scf.if %integer -> (i32) {
+    %bits = func.call @load_index(%x, %position) : (buffer, i64) -> (i32)
+    %signed = scalar.cmpi ne, %format, %unsigned : i32
+    %sign = scalar.constant -2147483648 : i32
+    %signed_key = scalar.xori %bits, %sign : i32
+    %ordered = scf.select %signed, %signed_key, %bits : i32
+    scf.yield %ordered : i32
+  } else {
+    %value = func.call @load_score(%x, %position, %format) : (buffer, i64, i32) -> (f32)
+    %ordered = func.call @sort_key(%value) : (f32) -> (i32)
+    scf.yield %ordered : i32
+  }
+  func.return %key : i32
+}
+
+func.def inline @axis_position(%base: i64, %column: i32, %inner: i32) -> (i64) {
+  %col = scalar.extui %column : i32 to i64
+  %stride = scalar.extui %inner : i32 to i64
+  %step = scalar.muli %col, %stride : i64
+  %position = scalar.addi %base, %step : i64
+  func.return %position : i64
+}
+
+// Compare (key, original column) pairs so equal values keep their input order.
+func.def inline @sort_pair(%x: buffer, %position: i64, %column: i32, %format: i32) -> (i64) {
+  %key = func.call @sort_key_at(%x, %position, %format) : (buffer, i64, i32) -> (i32)
+  %shift = scalar.constant 32 : i64
+  %wide_key = scalar.extui %key : i32 to i64
+  %high = scalar.shli %wide_key, %shift : i64
+  %low = scalar.extui %column : i32 to i64
+  %pair = scalar.ori %high, %low : i64
+  func.return %pair : i64
+}
+
+func.def inline @sort_tile(%x: buffer, %out: buffer, %columns: i32, %format: i32, %base: i64, %first: i32, %inner: i32) {
+  %item = kernel.workitem.id<x> : index
+  %lane = index.assume %item [range(%item, 0, 255)] : index
+  %tid = index.cast %lane : index to i32
+  %column = scalar.addi %first, %tid : i32
+  %position = func.call @axis_position(%base, %column, %inner) : (i64, i32, i32) -> (i64)
+  %active = scalar.cmpi ult, %tid, %columns : i32
+  %entry = scf.if %active -> (i64) {
+    %pair = func.call @sort_pair(%x, %position, %column, %format) : (buffer, i64, i32, i32) -> (i64)
+    scf.yield %pair : i64
+  } else {
+    %padding = scalar.constant -1 : i64
+    scf.yield %padding : i64
+  }
+  %scratch_bytes = index.constant 2048 : offset
+  %zero_byte = index.constant 0 : offset
+  %scratch = buffer.alloca<workgroup> align(8) %scratch_bytes : buffer
+  %entries = buffer.view %scratch[%zero_byte] : buffer -> view<256xi64>
+  view.store %entry, %entries[%lane] : i64, view<256xi64>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+  %zero = scalar.constant 0 : i32
+  %one = scalar.constant 1 : i32
+  %after_spans = scf.while(%half = %one : i32) -> (i32) {
+    %more = scalar.cmpi ult, %half, %columns : i32
+    scf.condition %more, %half : i1, i32
+  } do(%half_span: i32) {
+    %span = scalar.shli %half_span, %one : i32
+    %direction = scalar.andi %tid, %span : i32
+    %descending = scalar.cmpi ne, %direction, %zero : i32
+    %after_strides = scf.while(%before = %half_span : i32) -> (i32) {
+      %more_strides = scalar.cmpi ne, %before, %zero : i32
+      scf.condition %more_strides, %before : i1, i32
+    } do(%stride: i32) {
+      %other = scalar.xori %tid, %stride : i32
+      %first = scalar.cmpi ult, %tid, %other : i32
+      scf.if %first {
+        %other_lane = index.cast %other : i32 to index
+        %peer = index.assume %other_lane [range(%other_lane, 0, 255)] : index
+        %a = view.load %entries[%lane] : view<256xi64> -> i64
+        %b = view.load %entries[%peer] : view<256xi64> -> i64
+        %less = scalar.cmpi ult, %a, %b : i64
+        %greater = scalar.cmpi ugt, %a, %b : i64
+        %swap = scf.select %descending, %less, %greater : i1
+        scf.if %swap {
+          view.store %b, %entries[%lane] : i64, view<256xi64>
+          view.store %a, %entries[%peer] : i64, view<256xi64>
+        }
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %next = scalar.shrui %stride, %one : i32
+      scf.yield %next : i32
+    }
+    scf.yield %span : i32
+  }
+  scf.if %active {
+    %sorted = view.load %entries[%lane] : view<256xi64> -> i64
+    %expert = scalar.trunci %sorted : i64 to i32
+    func.call @store_index(%expert, %out, %position) : (i32, buffer, i64)
+  }
+  func.return
+}
+
+func.def inline @sort_row(%x: buffer, %out: buffer, %columns: i32, %format: i32) {
+  %row = kernel.workgroup.id<x> : index
+  %row32 = index.cast %row : index to i32
+  %row64 = scalar.extui %row32 : i32 to i64
+  %cols = scalar.extui %columns : i32 to i64
+  %base = scalar.muli %row64, %cols : i64
+  %zero = scalar.constant 0 : i32
+  %one = scalar.constant 1 : i32
+  func.call @sort_tile(%x, %out, %columns, %format, %base, %zero, %one) : (buffer, buffer, i32, i32, i64, i32, i32)
+  func.return
+}
+
+config.decl @sort_format : %value: index where [range(%value, 0, 4)]
+
+kernel.def export("argsort_tiles") @argsort_tiles(%groups: index, %width: index) {
+  %one = index.constant 1 : index
+  %bounded_width = index.assume %width [range(%width, 1, 256)] : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%bounded_width, %one, %one) : index
+} launch(%x: buffer, %out: buffer, %columns: i32, %inner: i32, %tiles: i32) {
+  %format_index = config.get @sort_format : index
+  %format = index.cast %format_index : index to i32
+  %id = kernel.workgroup.id<x> : index
+  %group = index.cast %id : index to i32
+  %row = scalar.divui %group, %tiles : i32
+  %tile = scalar.remui %group, %tiles : i32
+  %tile_width = scalar.constant 256 : i32
+  %first = scalar.muli %tile, %tile_width : i32
+  %outer = scalar.divui %row, %inner : i32
+  %within = scalar.remui %row, %inner : i32
+  %first_row = scalar.muli %outer, %columns : i32
+  %block = scalar.muli %first_row, %inner : i32
+  %start = scalar.addi %block, %within : i32
+  %base = scalar.extui %start : i32 to i64
+  %remaining = scalar.subi %columns, %first : i32
+  %tile_columns = scalar.minui %remaining, %tile_width : i32
+  func.call @sort_tile(%x, %out, %tile_columns, %format, %base, %first, %inner) : (buffer, buffer, i32, i32, i64, i32, i32)
+  kernel.return
+}
+
+// Each sorted run stays in order. Binary search its neighbor for the number
+// of entries that precede this one in the merged run.
+kernel.def export("argsort_merge") @argsort_merge(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %order: buffer, %out: buffer, %count: i32, %columns: i32, %inner: i32, %span: i32) {
+  %format_index = config.get @sort_format : index
+  %format = index.cast %format_index : index to i32
+  %start, %n, %step = func.call @element_range(%count) : (i32) -> (index, index, index)
+  %one = scalar.constant 1 : i32
+  scf.for %element = [%start to %n step %step] {
+    %linear = index.cast %element : index to i32
+    %row = scalar.divui %linear, %inner : i32
+    %col = scalar.remui %row, %columns : i32
+    %offset = scalar.muli %col, %inner : i32
+    %base32 = scalar.subi %linear, %offset : i32
+    %base = scalar.extui %base32 : i32 to i64
+    %pos = scalar.extui %linear : i32 to i64
+    %original = func.call @load_index(%order, %pos) : (buffer, i64) -> (i32)
+    %address = func.call @axis_position(%base, %original, %inner) : (i64, i32, i32) -> (i64)
+    %value = func.call @sort_pair(%x, %address, %original, %format) : (buffer, i64, i32, i32) -> (i64)
+    %mask = scalar.subi %span, %one : i32
+    %in_run = scalar.andi %col, %mask : i32
+    %first = scalar.subi %col, %in_run : i32
+    %other = scalar.xori %first, %span : i32
+    %end = scalar.addi %other, %span : i32
+    %limit = scalar.minui %end, %columns : i32
+    %rank, %unused = scf.while(%lo = %other, %hi = %limit : i32, i32) -> (i32, i32) {
+      %search = scalar.cmpi ult, %lo, %hi : i32
+      scf.condition %search, %lo, %hi : i1, i32, i32
+    } do(%left: i32, %right: i32) {
+      %distance = scalar.subi %right, %left : i32
+      %half = scalar.shrui %distance, %one : i32
+      %mid = scalar.addi %left, %half : i32
+      %slot = func.call @axis_position(%base, %mid, %inner) : (i64, i32, i32) -> (i64)
+      %peer = func.call @load_index(%order, %slot) : (buffer, i64) -> (i32)
+      %input = func.call @axis_position(%base, %peer, %inner) : (i64, i32, i32) -> (i64)
+      %pair = func.call @sort_pair(%x, %input, %peer, %format) : (buffer, i64, i32, i32) -> (i64)
+      %less = scalar.cmpi ult, %pair, %value : i64
+      %next = scalar.addi %mid, %one : i32
+      %lower = scf.select %less, %next, %left : i32
+      %upper = scf.select %less, %right, %mid : i32
+      scf.yield %lower, %upper : i32, i32
+    }
+    %preceding = scalar.subi %rank, %other : i32
+    %merged = scalar.minui %first, %other : i32
+    %within = scalar.addi %in_run, %preceding : i32
+    %destination = scalar.addi %merged, %within : i32
+    %output = func.call @axis_position(%base, %destination, %inner) : (i64, i32, i32) -> (i64)
+    func.call @store_index(%original, %out, %output) : (i32, buffer, i64)
+  }
+  kernel.return
+}
+
+func.def inline @gather_scores(%x: buffer, %indices: buffer, %out: buffer, %count: i32, %columns: i32, %selected: i32, %index_row: i32, %index_column: i32, %wide: i1) {
+  %start, %n, %step = func.call @element_range(%count) : (i32) -> (index, index, index)
+  scf.for %element = [%start to %n step %step] {
+    %linear = index.cast %element : index to i32
+    %i = scalar.extui %linear : i32 to i64
+    %row, %col = func.call @coordinates(%linear, %selected) : (i32, i32) -> (i64, i64)
+    %slot = func.call @strided_position(%row, %col, %index_row, %index_column) : (i64, i64, i32, i32) -> (i64)
+    %expert = func.call @load_index(%indices, %slot) : (buffer, i64) -> (i32)
+    %valid = scalar.cmpi ult, %expert, %columns : i32
+    %cols = scalar.extui %columns : i32 to i64
+    %expert_index = scalar.extui %expert : i32 to i64
+    %base = scalar.muli %row, %cols : i64
+    %source = scalar.addi %base, %expert_index : i64
+    scf.if %wide {
+      %bits = scf.if %valid -> (i32) {
+        %loaded = func.call @load_index(%x, %source) : (buffer, i64) -> (i32)
+        scf.yield %loaded : i32
+      } else {
+        %zero = scalar.constant 0 : i32
+        scf.yield %zero : i32
+      }
+      func.call @store_index(%bits, %out, %i) : (i32, buffer, i64)
+    } else {
+      %bytes = scalar.constant 2 : i64
+      %bits = scf.if %valid -> (i16) {
+        %address = func.call @byte_offset(%source, %bytes) : (i64, i64) -> (offset)
+        %input = buffer.view %x[%address] : buffer -> view<1xi16>
+        %loaded = view.load %input[0] : view<1xi16> -> i16
+        scf.yield %loaded : i16
+      } else {
+        %zero = scalar.constant 0 : i16
+        scf.yield %zero : i16
+      }
+      %address = func.call @byte_offset(%i, %bytes) : (i64, i64) -> (offset)
+      %output = buffer.view %out[%address] : buffer -> view<1xi16>
+      view.store %bits, %output[0] : i16, view<1xi16>
+    }
+  }
+  func.return
+}
+
+func.def inline @sum_axis(%x: buffer, %out: buffer, %count: i32, %axis_size: i32, %inner: i32, %format: i32) {
+  %start, %n, %step = func.call @element_range(%count) : (i32) -> (index, index, index)
+  scf.for %element = [%start to %n step %step] {
+    %linear = index.cast %element : index to i32
+    %i = scalar.extui %linear : i32 to i64
+    %row, %col = func.call @coordinates(%linear, %inner) : (i32, i32) -> (i64, i64)
+    %axis = func.call @unsigned_index(%axis_size) : (i32) -> (index)
+    %axis64 = scalar.extui %axis_size : i32 to i64
+    %stride = scalar.extui %inner : i32 to i64
+    %first_row = scalar.muli %row, %axis64 : i64
+    %first_position = scalar.muli %first_row, %stride : i64
+    %base = scalar.addi %first_position, %col : i64
+    %zero = index.constant 0 : index
+    %one = index.constant 1 : index
+    %initial = scalar.constant 0.0 : f32
+    %sum = scf.for %j = [%zero to %axis step %one](%acc = %initial : f32) -> (f32) {
+      %j32 = index.cast %j : index to i32
+      %j64 = scalar.extui %j32 : i32 to i64
+      %along = scalar.muli %j64, %stride : i64
+      %position = scalar.addi %base, %along : i64
+      %value = func.call @load_score(%x, %position, %format) : (buffer, i64, i32) -> (f32)
+      %next = scalar.addf %acc, %value : f32
+      scf.yield %next : f32
+    }
+    func.call @store_score(%sum, %out, %i, %format) : (f32, buffer, i64, i32)
+  }
+  func.return
+}
+
+kernel.def export("router_softmax_f32") @router_softmax_f32(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %out: buffer, %columns: i32) {
+  %format = scalar.constant 0 : i32
+  func.call @softmax_row(%x, %out, %columns, %format) : (buffer, buffer, i32, i32)
+  kernel.return
+}
+
+kernel.def export("router_softmax_f16") @router_softmax_f16(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %out: buffer, %columns: i32) {
+  %format = scalar.constant 1 : i32
+  func.call @softmax_row(%x, %out, %columns, %format) : (buffer, buffer, i32, i32)
+  kernel.return
+}
+
+kernel.def export("router_softmax_bf16") @router_softmax_bf16(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %out: buffer, %columns: i32) {
+  %format = scalar.constant 2 : i32
+  func.call @softmax_row(%x, %out, %columns, %format) : (buffer, buffer, i32, i32)
+  kernel.return
+}
+
+kernel.def export("router_argpartition_f32") @router_argpartition_f32(%groups: index, %width: index) {
+  %one = index.constant 1 : index
+  %bounded_width = index.assume %width [range(%width, 1, 256)] : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%bounded_width, %one, %one) : index
+} launch(%x: buffer, %out: buffer, %columns: i32) {
+  %format = scalar.constant 0 : i32
+  func.call @sort_row(%x, %out, %columns, %format) : (buffer, buffer, i32, i32)
+  kernel.return
+}
+
+kernel.def export("router_argpartition_f16") @router_argpartition_f16(%groups: index, %width: index) {
+  %one = index.constant 1 : index
+  %bounded_width = index.assume %width [range(%width, 1, 256)] : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%bounded_width, %one, %one) : index
+} launch(%x: buffer, %out: buffer, %columns: i32) {
+  %format = scalar.constant 1 : i32
+  func.call @sort_row(%x, %out, %columns, %format) : (buffer, buffer, i32, i32)
+  kernel.return
+}
+
+kernel.def export("router_argpartition_bf16") @router_argpartition_bf16(%groups: index, %width: index) {
+  %one = index.constant 1 : index
+  %bounded_width = index.assume %width [range(%width, 1, 256)] : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%bounded_width, %one, %one) : index
+} launch(%x: buffer, %out: buffer, %columns: i32) {
+  %format = scalar.constant 2 : i32
+  func.call @sort_row(%x, %out, %columns, %format) : (buffer, buffer, i32, i32)
+  kernel.return
+}
+
+kernel.def export("router_gather_f32") @router_gather_f32(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %indices: buffer, %out: buffer, %count: i32, %columns: i32, %selected: i32, %index_row: i32, %index_column: i32) {
+  %wide = scalar.constant true : i1
+  func.call @gather_scores(%x, %indices, %out, %count, %columns, %selected, %index_row, %index_column, %wide) : (buffer, buffer, buffer, i32, i32, i32, i32, i32, i1)
+  kernel.return
+}
+
+kernel.def export("router_gather_f16") @router_gather_f16(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %indices: buffer, %out: buffer, %count: i32, %columns: i32, %selected: i32, %index_row: i32, %index_column: i32) {
+  %wide = scalar.constant false : i1
+  func.call @gather_scores(%x, %indices, %out, %count, %columns, %selected, %index_row, %index_column, %wide) : (buffer, buffer, buffer, i32, i32, i32, i32, i32, i1)
+  kernel.return
+}
+
+kernel.def export("router_gather_bf16") @router_gather_bf16(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %indices: buffer, %out: buffer, %count: i32, %columns: i32, %selected: i32, %index_row: i32, %index_column: i32) {
+  %wide = scalar.constant false : i1
+  func.call @gather_scores(%x, %indices, %out, %count, %columns, %selected, %index_row, %index_column, %wide) : (buffer, buffer, buffer, i32, i32, i32, i32, i32, i1)
+  kernel.return
+}
+
+kernel.def export("router_sum_f32") @router_sum_f32(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %out: buffer, %count: i32, %axis_size: i32, %inner: i32) {
+  %format = scalar.constant 0 : i32
+  func.call @sum_axis(%x, %out, %count, %axis_size, %inner, %format) : (buffer, buffer, i32, i32, i32, i32)
+  kernel.return
+}
+
+kernel.def export("router_sum_f16") @router_sum_f16(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %out: buffer, %count: i32, %axis_size: i32, %inner: i32) {
+  %format = scalar.constant 1 : i32
+  func.call @sum_axis(%x, %out, %count, %axis_size, %inner, %format) : (buffer, buffer, i32, i32, i32, i32)
+  kernel.return
+}
+
+kernel.def export("router_sum_bf16") @router_sum_bf16(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %out: buffer, %count: i32, %axis_size: i32, %inner: i32) {
+  %format = scalar.constant 2 : i32
+  func.call @sum_axis(%x, %out, %count, %axis_size, %inner, %format) : (buffer, buffer, i32, i32, i32, i32)
+  kernel.return
+}

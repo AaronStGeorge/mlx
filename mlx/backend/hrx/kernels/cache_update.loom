@@ -1,0 +1,79 @@
+// Negative strides are relative to the source view's logical origin. Keep each
+// product wide until the signed terms have been added to that origin.
+func.def inline @cache_offset(%origin: i64, %head: i64, %token: i64, %feature: i64, %head_stride: i64, %time_stride: i64, %feature_stride: i64) -> (offset) {
+  %h = scalar.muli %head, %head_stride : i64
+  %t = scalar.muli %token, %time_stride : i64
+  %f = scalar.muli %feature, %feature_stride : i64
+  %row = scalar.addi %origin, %h : i64
+  %start = scalar.addi %row, %t : i64
+  %element = scalar.addi %start, %f : i64
+  %one = scalar.constant 1 : i64
+  %bytes = scalar.shli %element, %one : i64
+  %address = scalar.assume %bytes [range(%bytes, 0, 9223372036854775807)] : i64
+  %byte_offset = index.cast %address : i64 to offset
+  func.return %byte_offset : offset
+}
+
+kernel.def export("copy_cache_tokens") @copy_cache_tokens(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%src: buffer, %dst: buffer, %count: i32, %tokens: i32, %features: i32, %first_token: i32, %origin: i32, %src_head_stride: i32, %src_time_stride: i32, %src_feature_stride: i32, %dst_head_stride: i32, %dst_time_stride: i32, %dst_feature_stride: i32) {
+  %start = kernel.workitem.dispatch.id<x> : index
+  %groups = kernel.workgroup.count<x> : index
+  %width = kernel.workgroup.size<x> : index
+  %step = index.mul %groups, %width : index
+  %count64 = scalar.extui %count : i32 to i64
+  %n = index.cast %count64 : i64 to index
+  scf.for %i = [%start to %n step %step] {
+    %i32 = index.cast %i : index to i32
+    %row = scalar.divui %i32, %features : i32
+    %head32 = scalar.divui %row, %tokens : i32
+    %token32 = scalar.remui %row, %tokens : i32
+    %feature32 = scalar.remui %i32, %features : i32
+    %dst_token32 = scalar.addi %first_token, %token32 : i32
+
+    %head = scalar.extui %head32 : i32 to i64
+    %token = scalar.extui %token32 : i32 to i64
+    %feature = scalar.extui %feature32 : i32 to i64
+    %src_origin = scalar.extui %origin : i32 to i64
+    %src_head = scalar.extsi %src_head_stride : i32 to i64
+    %src_time = scalar.extsi %src_time_stride : i32 to i64
+    %src_feature = scalar.extsi %src_feature_stride : i32 to i64
+    %source = func.call @cache_offset(%src_origin, %head, %token, %feature, %src_head, %src_time, %src_feature) : (i64, i64, i64, i64, i64, i64, i64) -> (offset)
+
+    %dst_origin = scalar.constant 0 : i64
+    %dst_token = scalar.extui %dst_token32 : i32 to i64
+    %dst_head = scalar.extui %dst_head_stride : i32 to i64
+    %dst_time = scalar.extui %dst_time_stride : i32 to i64
+    %dst_feature = scalar.extui %dst_feature_stride : i32 to i64
+    %dest = func.call @cache_offset(%dst_origin, %head, %dst_token, %feature, %dst_head, %dst_time, %dst_feature) : (i64, i64, i64, i64, i64, i64, i64) -> (offset)
+
+    %input = buffer.view %src[%source] : buffer -> view<1xi16>
+    %output = buffer.view %dst[%dest] : buffer -> view<1xi16>
+    %value = view.load %input[0] : view<1xi16> -> i16
+    view.store %value, %output[0] : i16, view<1xi16>
+  }
+  kernel.return
+}
+
+check.case public @cache_update_reversed {
+  %groups = check.literal value(1) : index
+  %count = check.literal value(6) : i32
+  %tokens = check.literal value(3) : i32
+  %features = check.literal value(2) : i32
+  %one = check.literal value(1) : i32
+  %origin = check.literal value(5) : i32
+  %back_row = check.literal value(-2) : i32
+  %back_one = check.literal value(-1) : i32
+  %src = check.generate.iota offset(1) step(1) : tensor<6xi16>
+  %dst = check.generate.fill value(0) : tensor<8xi16>
+  kernel.launch @copy_cache_tokens[%groups](%src, %dst, %count, %tokens, %features, %one, %origin, %count, %back_row, %back_one, %count, %features, %one) : [index](tensor<6xi16>, tensor<8xi16>, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)
+  %prefix = check.tensor.view %dst offset(0) : tensor<8xi16> -> tensor<2xi16>
+  %updated = check.tensor.view %dst offset(4) : tensor<8xi16> -> tensor<6xi16>
+  %zeros = check.generate.fill value(0) : tensor<2xi16>
+  %reversed = check.generate.iota offset(6) step(-1) : tensor<6xi16>
+  check.expect.bitwise actual(%prefix) expected(%zeros) : tensor<2xi16>
+  check.expect.bitwise actual(%updated) expected(%reversed) : tensor<6xi16>
+  check.return
+}

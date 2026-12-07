@@ -113,6 +113,8 @@ endif()
 
 if(MLX_BUILD_METAL OR MLX_BUILD_CUDA)
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/backend/gpu)
+elseif(MLX_BUILD_HRX)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/backend/hrx)
 else()
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/backend/no_gpu)
 endif()

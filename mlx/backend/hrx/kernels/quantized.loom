@@ -1,0 +1,751 @@
+// Four wave32 subgroups compute four output elements per workgroup. Keep the
+// butterfly order and the two fused operations used by the affine dot product.
+func.def device inline @wave_sum(%partial: f32) -> (f32) {
+  %start = index.constant 0 : index
+  %steps = index.constant 5 : index
+  %unit = index.constant 1 : index
+  %half = scalar.constant 16 : i32
+  %width = scalar.constant 32 : i32
+  %sum = scf.for %step = [%start to %steps step %unit](%acc = %partial : f32) -> (f32) unroll {
+    %shift = index.cast %step : index to i32
+    %distance = scalar.shrui %half, %shift : i32
+    %other, %valid = kernel.subgroup.shuffle<xor> %acc, %distance, %width : f32, i32, i32
+    %next = scalar.addf %acc, %other : f32
+    scf.yield %next : f32
+  }
+  func.return %sum : f32
+}
+
+func.def device inline @affine_word(%activations: vector<8xf32>, %packed: i32, %scale: f32, %bias: f32, %sum: f32) -> (f32) {
+  %word_bits = vector.splat %packed : vector<1xi32>
+  %codes = vector.bitunpacku<4> %word_bits : vector<1xi32> -> vector<8xi32>
+  %values = vector.uitofp %codes : vector<8xi32> to vector<8xf32>
+  %scale8 = vector.splat %scale : vector<8xf32>
+  %bias8 = vector.splat %bias : vector<8xf32>
+  %dequantized = vector.fmaf %values, %scale8, %bias8 : vector<8xf32>
+  %next = vector.dotf %activations, %dequantized, %sum : vector<8xf32>, vector<8xf32>, f32
+  func.return %next : f32
+}
+
+func.def device inline @affine_dot(%x: f32, %packed: i32, %shift: i32, %scale: f32, %bias: f32, %sum: f32) -> (f32) {
+  %mask = scalar.constant 15 : i32
+  %field = scalar.shrui %packed, %shift : i32
+  %q = scalar.andi %field, %mask : i32
+  %qf = scalar.uitofp %q : i32 to f32
+  %weight = scalar.fmaf %qf, %scale, %bias : f32
+  %next = scalar.fmaf %x, %weight, %sum : f32
+  func.return %next : f32
+}
+
+// MLX binds each view at its lowest address. Combine signed strides before
+// converting the final nonnegative byte displacement to a Loom offset.
+func.def device inline @byte_offset(%element: i64, %element_bytes: i64) -> (offset) {
+  %bytes = scalar.muli %element, %element_bytes : i64
+  %nonnegative = scalar.assume %bytes [range(%bytes, 0, 9223372036854775807)] : i64
+  %offset = index.cast %nonnegative : i64 to offset
+  func.return %offset : offset
+}
+
+func.def device inline @load_word(%storage: buffer, %position: i64) -> (i32) {
+  %word_bytes = scalar.constant 4 : i64
+  %offset = func.call @byte_offset(%position, %word_bytes) : (i64, i64) -> (offset)
+  %v = buffer.view %storage[%offset] : buffer -> view<1xi32>
+  %word = view.load %v[0] : view<1xi32> -> i32
+  func.return %word : i32
+}
+
+// Each fixed-width kernel loads the eight activations for a packed word
+// together. The MLX dispatch checks the 16-byte alignment of the x binding.
+func.def device inline @qmv(%inner: index, %x: buffer, %weights: buffer, %scales: buffer, %biases: buffer, %out: buffer) {
+  %zero = index.constant 0 : index
+  %unit = index.constant 1 : index
+  %per_word = index.constant 8 : index
+  %per_scale = index.constant 64 : index
+  %wave_width = index.constant 32 : index
+  %per_tile = index.constant 256 : index
+  %four = scalar.constant 4 : i32
+  %f16_bytes = scalar.constant 2 : i64
+  %word_bytes = scalar.constant 4 : i64
+  %origin = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %group_id = index.cast %group : index to i32
+  %lane = kernel.subgroup.lane.id : index
+  %wave = kernel.subgroup.id : index
+  %wave_id = index.cast %wave : index to i32
+  %first_column = scalar.muli %group_id, %four : i32
+  %group_row = scalar.extui %first_column : i32 to i64
+  %words = index.div %inner, %per_word : index
+  %scale_count = index.div %inner, %per_scale : index
+  %tiles = index.div %inner, %per_tile : index
+  %words_wide = index.cast %words : index to i64
+  %scales_wide = index.cast %scale_count : index to i64
+  %w_bytes = scalar.muli %words_wide, %word_bytes : i64
+  %s_bytes = scalar.muli %scales_wide, %f16_bytes : i64
+  %w_offset = func.call @byte_offset(%group_row, %w_bytes) : (i64, i64) -> (offset)
+  %s_offset = func.call @byte_offset(%group_row, %s_bytes) : (i64, i64) -> (offset)
+  %aligned_x = buffer.assume.alignment %x {minimum_alignment = 16} : buffer
+  %xv = buffer.view %aligned_x[%origin] : buffer -> view<[%inner]xf16>
+  %wv = buffer.view %weights[%w_offset] : buffer -> view<4x[%words]xi32>
+  %sv = buffer.view %scales[%s_offset] : buffer -> view<4x[%scale_count]xf16>
+  %bv = buffer.view %biases[%s_offset] : buffer -> view<4x[%scale_count]xf16>
+  %initial = scalar.constant 0.0 : f32
+  %unroll = index.constant 4 : index
+  %partial = scf.for %tile = [%zero to %tiles step %unit](%sum = %initial : f32) -> (f32) unroll(%unroll) {
+    %word = index.madd %tile, %wave_width, %lane : index
+    %start = index.mul %word, %per_word : index
+    %scale_group = index.div %word, %per_word : index
+    %xs = vector.load %xv[%start] : view<[%inner]xf16> -> vector<8xf16>
+    %packed = view.load %wv[%wave, %word] : view<4x[%words]xi32> -> i32
+    %s = view.load %sv[%wave, %scale_group] : view<4x[%scale_count]xf16> -> f16
+    %b = view.load %bv[%wave, %scale_group] : view<4x[%scale_count]xf16> -> f16
+    %scale = scalar.extf %s : f16 to f32
+    %bias = scalar.extf %b : f16 to f32
+    %activations = vector.extf %xs : vector<8xf16> to vector<8xf32>
+    %word_sum = func.call @affine_word(%activations, %packed, %scale, %bias, %sum) : (vector<8xf32>, i32, f32, f32, f32) -> (f32)
+    scf.yield %word_sum : f32
+  }
+  %result = func.call @wave_sum(%partial) : (f32) -> (f32)
+  %leader = index.cmp eq, %lane, %zero : index
+  scf.if %leader {
+    %output_element = scalar.addi %first_column, %wave_id : i32
+    %output_index = index.cast %output_element : i32 to index
+    %element_bytes = index.constant 2 : offset
+    %output_bytes = index.scale %output_index, %element_bytes : index, offset -> offset
+    %ov = buffer.view %out[%output_bytes] : buffer -> view<1xf16>
+    %value = scalar.fptrunc %result : f32 to f16
+    view.store %value, %ov[0] : f16, view<1xf16>
+  }
+  func.return
+}
+
+config.decl @K : %value: index where [range(%value, 768, 14336)]
+
+kernel.def export("qmv_affine4_f16") @qmv_affine4_f16(%groups: index) {
+  %unit = index.constant 1 : index
+  %width = index.constant 128 : index
+  kernel.launch.config workgroups(%groups, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %weights: buffer, %scales: buffer, %biases: buffer, %out: buffer) {
+  %inner = config.get @K : index
+  func.call @qmv(%inner, %x, %weights, %scales, %biases, %out) : (index, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+func.def device inline @qmv_bf16(%inner: index, %x: buffer, %weights: buffer, %scales: buffer, %biases: buffer, %lhs: buffer, %rhs: buffer, %out: buffer, %columns: i32, %gather: i32, %lhs_step: i32, %rhs_step: i32, %group_id: i32, %lane: index, %wave: index) {
+  %zero = index.constant 0 : index
+  %unit = index.constant 1 : index
+  %per_word = index.constant 8 : index
+  %per_scale = index.constant 64 : index
+  %wave_width = index.constant 32 : index
+  %per_tile = index.constant 256 : index
+  %c0 = scalar.constant 0 : i32
+  %four = scalar.constant 4 : i32
+  %wide_zero = scalar.constant 0 : i64
+  %bf16_bytes = scalar.constant 2 : i64
+  %word_bytes = scalar.constant 4 : i64
+  %wave_id = index.cast %wave : index to i32
+  %has_indices = scalar.cmpi ne, %gather, %c0 : i32
+  %group_in_row, %x_batch, %w_batch = scf.if %has_indices -> (i32, i64, i64) {
+    %groups_per_row = scalar.divui %columns, %four : i32
+    %b, %g = scalar.divremui %group_id, %groups_per_row : i32
+    %left = scalar.muli %b, %lhs_step : i32
+    %right = scalar.muli %b, %rhs_step : i32
+    %left_wide = scalar.extui %left : i32 to i64
+    %right_wide = scalar.extui %right : i32 to i64
+    %xb = func.call @load_word(%lhs, %left_wide) : (buffer, i64) -> (i32)
+    %wb = func.call @load_word(%rhs, %right_wide) : (buffer, i64) -> (i32)
+    %xb_wide = scalar.extui %xb : i32 to i64
+    %wb_wide = scalar.extui %wb : i32 to i64
+    scf.yield %g, %xb_wide, %wb_wide : i32, i64, i64
+  } else {
+    scf.yield %group_id, %wide_zero, %wide_zero : i32, i64, i64
+  }
+  %first_column = scalar.muli %group_in_row, %four : i32
+  %column = scalar.extui %first_column : i32 to i64
+  %cols = scalar.extui %columns : i32 to i64
+  %first_row = scalar.muli %w_batch, %cols : i64
+  %group_row = scalar.addi %first_row, %column : i64
+  %words = index.div %inner, %per_word : index
+  %scale_count = index.div %inner, %per_scale : index
+  %tiles = index.div %inner, %per_tile : index
+  %inner_wide = index.cast %inner : index to i64
+  %words_wide = index.cast %words : index to i64
+  %scales_wide = index.cast %scale_count : index to i64
+  %x_bytes = scalar.muli %inner_wide, %bf16_bytes : i64
+  %w_bytes = scalar.muli %words_wide, %word_bytes : i64
+  %s_bytes = scalar.muli %scales_wide, %bf16_bytes : i64
+  %x_offset = func.call @byte_offset(%x_batch, %x_bytes) : (i64, i64) -> (offset)
+  %w_offset = func.call @byte_offset(%group_row, %w_bytes) : (i64, i64) -> (offset)
+  %s_offset = func.call @byte_offset(%group_row, %s_bytes) : (i64, i64) -> (offset)
+  %aligned_x = buffer.assume.alignment %x {minimum_alignment = 16} : buffer
+  %xv = buffer.view %aligned_x[%x_offset] : buffer -> view<[%inner]xbf16>
+  %wv = buffer.view %weights[%w_offset] : buffer -> view<4x[%words]xi32>
+  %sv = buffer.view %scales[%s_offset] : buffer -> view<4x[%scale_count]xbf16>
+  %bv = buffer.view %biases[%s_offset] : buffer -> view<4x[%scale_count]xbf16>
+  %initial = scalar.constant 0.0 : f32
+  %partial = scf.for %tile = [%zero to %tiles step %unit](%sum = %initial : f32) -> (f32) unroll {
+    %word = index.madd %tile, %wave_width, %lane : index
+    %start = index.mul %word, %per_word : index
+    %scale_group = index.div %word, %per_word : index
+    %xs = vector.load %xv[%start] : view<[%inner]xbf16> -> vector<8xbf16>
+    %packed = view.load %wv[%wave, %word] : view<4x[%words]xi32> -> i32
+    %s = view.load %sv[%wave, %scale_group] : view<4x[%scale_count]xbf16> -> bf16
+    %b = view.load %bv[%wave, %scale_group] : view<4x[%scale_count]xbf16> -> bf16
+    %scale = scalar.extf %s : bf16 to f32
+    %bias = scalar.extf %b : bf16 to f32
+    %activations = vector.extf %xs : vector<8xbf16> to vector<8xf32>
+    %word_sum = func.call @affine_word(%activations, %packed, %scale, %bias, %sum) : (vector<8xf32>, i32, f32, f32, f32) -> (f32)
+    scf.yield %word_sum : f32
+  }
+  %result = func.call @wave_sum(%partial) : (f32) -> (f32)
+  %leader = index.cmp eq, %lane, %zero : index
+  scf.if %leader {
+    %first_output = scalar.muli %group_id, %four : i32
+    %output_element = scalar.addi %first_output, %wave_id : i32
+    %output_index = index.cast %output_element : i32 to index
+    %element_bytes = index.constant 2 : offset
+    %output_bytes = index.scale %output_index, %element_bytes : index, offset -> offset
+    %ov = buffer.view %out[%output_bytes] : buffer -> view<1xbf16>
+    %value = scalar.fptrunc %result : f32 to bf16
+    view.store %value, %ov[0] : bf16, view<1xbf16>
+  }
+  func.return
+}
+
+kernel.def export("qmv_affine4_bf16") @qmv_affine4_bf16(%groups: index) {
+  %unit = index.constant 1 : index
+  %width = index.constant 128 : index
+  kernel.launch.config workgroups(%groups, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %weights: buffer, %scales: buffer, %biases: buffer, %lhs: buffer, %rhs: buffer, %out: buffer, %columns: i32, %gather: i32, %lhs_step: i32, %rhs_step: i32) {
+  %inner = config.get @K : index
+  %group = kernel.workgroup.id<x> : index
+  %group_id = index.cast %group : index to i32
+  %lane = kernel.subgroup.lane.id : index
+  %wave = kernel.subgroup.id : index
+  func.call @qmv_bf16(%inner, %x, %weights, %scales, %biases, %lhs, %rhs, %out, %columns, %gather, %lhs_step, %rhs_step, %group_id, %lane, %wave) : (index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, index, index)
+  kernel.return
+}
+
+// Adjacent workgroups read the same activation and write four columns to
+// opposite banks. The weight and output pointers are uniform within a group.
+kernel.def export("qmv_affine4_bf16_pair") @qmv_affine4_bf16_pair(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 128 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %w0: buffer, %s0: buffer, %b0: buffer, %l0: buffer, %o0: buffer, %w1: buffer, %s1: buffer, %b1: buffer, %l1: buffer, %o1: buffer, %rhs: buffer, %columns: i32, %left0_step: i32, %left1_step: i32, %rhs_step: i32) {
+  %two = index.constant 2 : index
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %subgroup = kernel.subgroup.id : index
+  %bank = index.rem %group, %two : index
+  %unit = index.constant 1 : index
+  %second = index.cmp eq, %bank, %unit : index
+  %weights = scf.select %second, %w1, %w0 : buffer
+  %scales = scf.select %second, %s1, %s0 : buffer
+  %biases = scf.select %second, %b1, %b0 : buffer
+  %lhs = scf.select %second, %l1, %l0 : buffer
+  %out = scf.select %second, %o1, %o0 : buffer
+  %lhs_step = scf.select %second, %left1_step, %left0_step : i32
+  %quad = index.div %group, %two : index
+  %group_id = index.cast %quad : index to i32
+  %gather = scalar.constant 1 : i32
+  %inner = config.get @K : index
+  func.call @qmv_bf16(%inner, %x, %weights, %scales, %biases, %lhs, %rhs, %out, %columns, %gather, %lhs_step, %rhs_step, %group_id, %lane, %subgroup) : (index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, index, index)
+  kernel.return
+}
+
+// Shapes are 32-bit. Use word division for small positions and keep the full 64-bit
+// quotient for later output chunks and large batches.
+func.def device inline @divide_by_extent(%position: i64, %extent: i32) -> (i64, i64) {
+  %max_word = scalar.constant 4294967295 : i64
+  %fits = scalar.cmpi ule, %position, %max_word : i64
+  %quotient, %remainder = scf.if %fits -> (i64, i64) {
+    %word = scalar.trunci %position : i64 to i32
+    %q, %r = scalar.divremui %word, %extent : i32
+    %q64 = scalar.extui %q : i32 to i64
+    %r64 = scalar.extui %r : i32 to i64
+    scf.yield %q64, %r64 : i64, i64
+  } else {
+    %wide_extent = scalar.extui %extent : i32 to i64
+    %q, %r = scalar.divremui %position, %wide_extent : i64
+    scf.yield %q, %r : i64, i64
+  }
+  func.return %quotient, %remainder : i64, i64
+}
+
+// The layout buffer holds 64-bit element offsets and signed strides. Its batch
+// axes are stored innermost first, with singleton dimensions removed.
+func.def device inline @matrix_view(%layouts: buffer, %strided: i1, %slot: index, %batch: i64, %rows: i32, %cols: i32) -> (i64, i64, i64) {
+  %unit = index.constant 1 : index
+  %one = scalar.constant 1 : i64
+  %base, %row_stride, %col_stride = scf.if %strided -> (i64, i64, i64) {
+    %zero = index.constant 0 : index
+    %origin = index.constant 0 : offset
+    %descriptor_count = index.add %slot, %unit : index
+    %table = buffer.view %layouts[%origin] : buffer -> view<[%descriptor_count]xi64>
+    %start = view.load %table[%slot] : view<[%descriptor_count]xi64> -> i64
+    %word_bytes = scalar.constant 8 : i64
+    %header_offset = func.call @byte_offset(%start, %word_bytes) : (i64, i64) -> (offset)
+    %header = buffer.view %layouts[%header_offset] : buffer -> view<4xi64>
+    %initial = view.load %header[0] : view<4xi64> -> i64
+    %rs = view.load %header[1] : view<4xi64> -> i64
+    %cs = view.load %header[2] : view<4xi64> -> i64
+    %rank = view.load %header[3] : view<4xi64> -> i64
+    %rank32 = scalar.trunci %rank : i64 to i32
+    %axes = index.cast %rank32 : i32 to index
+    %header_words = scalar.constant 4 : i64
+    %first_axis = scalar.addi %start, %header_words : i64
+    %pair = index.constant 2 : index
+    %has_axes = index.cmp ne, %axes, %zero : index
+    %zero64 = scalar.constant 0 : i64
+    %has_batch = scalar.cmpi ne, %batch, %zero64 : i64
+    %traverse = scalar.andi %has_axes, %has_batch : i1
+    %offset = scf.if %traverse -> (i64) {
+      %last = index.sub %axes, %unit : index
+      %minor_offset, %major_index = scf.for %axis = [%zero to %last step %unit](%pos = %initial : i64, %remaining = %batch : i64) -> (i64, i64) {
+        %pair_index = index.mul %axis, %pair : index
+        %pair_wide = index.cast %pair_index : index to i64
+        %axis_word = scalar.addi %first_axis, %pair_wide : i64
+        %axis_offset = func.call @byte_offset(%axis_word, %word_bytes) : (i64, i64) -> (offset)
+        %desc = buffer.view %layouts[%axis_offset] : buffer -> view<2xi64>
+        %extent = view.load %desc[0] : view<2xi64> -> i64
+        %stride = view.load %desc[1] : view<2xi64> -> i64
+        %extent32 = scalar.trunci %extent : i64 to i32
+        %higher, %coord = func.call @divide_by_extent(%remaining, %extent32) : (i64, i32) -> (i64, i64)
+        %delta = scalar.muli %coord, %stride : i64
+        %next = scalar.addi %pos, %delta : i64
+        scf.yield %next, %higher : i64, i64
+      }
+      %last_pair = index.mul %last, %pair : index
+      %stride_word = index.add %last_pair, %unit : index
+      %last_word = index.cast %stride_word : index to i64
+      %word = scalar.addi %first_axis, %last_word : i64
+      %major_offset = func.call @byte_offset(%word, %word_bytes) : (i64, i64) -> (offset)
+      %desc = buffer.view %layouts[%major_offset] : buffer -> view<1xi64>
+      %stride = view.load %desc[0] : view<1xi64> -> i64
+      %delta = scalar.muli %major_index, %stride : i64
+      %total = scalar.addi %minor_offset, %delta : i64
+      scf.yield %total : i64
+    } else {
+      scf.yield %initial : i64
+    }
+    scf.yield %offset, %rs, %cs : i64, i64, i64
+  } else {
+    %rows64 = scalar.extui %rows : i32 to i64
+    %cols64 = scalar.extui %cols : i32 to i64
+    %first_row = scalar.muli %batch, %rows64 : i64
+    %first = scalar.muli %first_row, %cols64 : i64
+    scf.yield %first, %cols64, %one : i64, i64, i64
+  }
+  func.return %base, %row_stride, %col_stride : i64, i64, i64
+}
+
+func.def device inline @matrix_line(%layouts: buffer, %strided: i1, %slot: index, %batch: i64, %rows: i32, %cols: i32, %coordinate: i64, %fixed_row: i1) -> (i64, i64) {
+  %base, %rs, %cs = func.call @matrix_view(%layouts, %strided, %slot, %batch, %rows, %cols) : (buffer, i1, index, i64, i32, i32) -> (i64, i64, i64)
+  %fixed_stride = scf.select %fixed_row, %rs, %cs : i64
+  %step = scf.select %fixed_row, %cs, %rs : i64
+  %displacement = scalar.muli %coordinate, %fixed_stride : i64
+  %start = scalar.addi %base, %displacement : i64
+  func.return %start, %step : i64, i64
+}
+
+func.def device inline @gather_index(%indices: buffer, %layouts: buffer, %strided: i1, %slot: index, %batch: i64, %step: i32) -> (i64) {
+  %one = scalar.constant 1 : i32
+  %position, %rs, %cs = func.call @matrix_view(%layouts, %strided, %slot, %batch, %one, %step) : (buffer, i1, index, i64, i32, i32) -> (i64, i64, i64)
+  %value = func.call @load_word(%indices, %position) : (buffer, i64) -> (i32)
+  %ordinal = scalar.extui %value : i32 to i64
+  func.return %ordinal : i64
+}
+
+func.def device inline @load_real(%storage: buffer, %element: i64, %is_float: i1, %is_bfloat: i1) -> (f32) {
+  %value = scf.if %is_float -> (f32) {
+    %word = func.call @load_word(%storage, %element) : (buffer, i64) -> (i32)
+    %f = scalar.bitcast %word : i32 to f32
+    scf.yield %f : f32
+  } else {
+    %half_bytes = scalar.constant 2 : i64
+    %offset = func.call @byte_offset(%element, %half_bytes) : (i64, i64) -> (offset)
+    %view = buffer.view %storage[%offset] : buffer -> view<1xi16>
+    %bits = view.load %view[0] : view<1xi16> -> i16
+    %bf = scalar.bitcast %bits : i16 to bf16
+    %hf = scalar.bitcast %bits : i16 to f16
+    %bfloat = scalar.extf %bf : bf16 to f32
+    %half = scalar.extf %hf : f16 to f32
+    %f = scf.select %is_bfloat, %bfloat, %half : f32
+    scf.yield %f : f32
+  }
+  func.return %value : f32
+}
+
+func.def device inline @store_real(%out: buffer, %position: i64, %value: f32, %is_float: i1, %is_bfloat: i1) {
+  scf.if %is_float {
+    %float_bytes = scalar.constant 4 : i64
+    %offset = func.call @byte_offset(%position, %float_bytes) : (i64, i64) -> (offset)
+    %view = buffer.view %out[%offset] : buffer -> view<1xf32>
+    view.store %value, %view[0] : f32, view<1xf32>
+  } else {
+    %half_bytes = scalar.constant 2 : i64
+    %offset = func.call @byte_offset(%position, %half_bytes) : (i64, i64) -> (offset)
+    %view = buffer.view %out[%offset] : buffer -> view<1xi16>
+    %bf = scalar.fptrunc %value : f32 to bf16
+    %hf = scalar.fptrunc %value : f32 to f16
+    %bf_bits = scalar.bitcast %bf : bf16 to i16
+    %hf_bits = scalar.bitcast %hf : f16 to i16
+    %bits = scf.select %is_bfloat, %bf_bits, %hf_bits : i16
+    view.store %bits, %view[0] : i16, view<1xi16>
+  }
+  func.return
+}
+
+func.def device inline @load_activations(%x: buffer, %first: i64, %stride: i64, %is_float: i1, %is_bfloat: i1) -> (vector<8xf32>) {
+  %one = scalar.constant 1 : i64
+  %dense = scalar.cmpi eq, %stride, %one : i64
+  %values = scf.if %dense -> (vector<8xf32>) {
+    %chunk = scf.if %is_float -> (vector<8xf32>) {
+      %bytes = scalar.constant 4 : i64
+      %offset = func.call @byte_offset(%first, %bytes) : (i64, i64) -> (offset)
+      %v = buffer.view %x[%offset] : buffer -> view<8xf32>
+      %data = vector.load %v[0] : view<8xf32> -> vector<8xf32>
+      scf.yield %data : vector<8xf32>
+    } else {
+      %bytes = scalar.constant 2 : i64
+      %offset = func.call @byte_offset(%first, %bytes) : (i64, i64) -> (offset)
+      %v = buffer.view %x[%offset] : buffer -> view<8xi16>
+      %bits = vector.load %v[0] : view<8xi16> -> vector<8xi16>
+      %bf = vector.bitcast %bits : vector<8xi16> to vector<8xbf16>
+      %hf = vector.bitcast %bits : vector<8xi16> to vector<8xf16>
+      %bf_values = vector.extf %bf : vector<8xbf16> to vector<8xf32>
+      %hf_values = vector.extf %hf : vector<8xf16> to vector<8xf32>
+      %data = scf.select %is_bfloat, %bf_values, %hf_values : vector<8xf32>
+      scf.yield %data : vector<8xf32>
+    }
+    scf.yield %chunk : vector<8xf32>
+  } else {
+    %zero = index.constant 0 : index
+    %eight = index.constant 8 : index
+    %unit = index.constant 1 : index
+    %initial = vector.splatf 0.0 : vector<8xf32>
+    %chunk = scf.for %j = [%zero to %eight step %unit](%v = %initial : vector<8xf32>) -> (vector<8xf32>) unroll {
+      %j64 = index.cast %j : index to i64
+      %delta = scalar.muli %j64, %stride : i64
+      %xi = scalar.addi %first, %delta : i64
+      %value = func.call @load_real(%x, %xi, %is_float, %is_bfloat) : (buffer, i64, i1, i1) -> (f32)
+      %next = vector.insert %value into %v[%j] : f32, vector<8xf32>
+      scf.yield %next : vector<8xf32>
+    }
+    scf.yield %chunk : vector<8xf32>
+  }
+  func.return %values : vector<8xf32>
+}
+
+// A transposed dot consumes all eight nibbles of each word. In the other
+// orientation a lane follows a column through the weight, scale and bias rows.
+func.def device inline @typed_dot(%x: buffer, %w: buffer, %s: buffer, %b: buffer, %x_base: i64, %x_stride: i64, %w_base: i64, %w_stride: i64, %s_base: i64, %s_stride: i64, %b_base: i64, %b_stride: i64, %inner: index, %elements_per_step: index, %first_shift: i32, %is_float: i1, %is_bfloat: i1) -> (f32) {
+  %unit = index.constant 1 : index
+  %width = index.constant 32 : index
+  %lane = kernel.subgroup.lane.id : index
+  %one_element = index.cmp eq, %elements_per_step, %unit : index
+  %count = index.div %inner, %elements_per_step : index
+  %initial = scalar.constant 0.0 : f32
+  %partial = scf.for %i = [%lane to %count step %width](%sum = %initial : f32) -> (f32) {
+    %step64 = index.cast %i : index to i64
+    %w_delta = scalar.muli %step64, %w_stride : i64
+    %wi = scalar.addi %w_base, %w_delta : i64
+    %packed = func.call @load_word(%w, %wi) : (buffer, i64) -> (i32)
+    %scale_group = index.div %i, %elements_per_step : index
+    %group64 = index.cast %scale_group : index to i64
+    %s_delta = scalar.muli %group64, %s_stride : i64
+    %si = scalar.addi %s_base, %s_delta : i64
+    %b_delta = scalar.muli %group64, %b_stride : i64
+    %bi = scalar.addi %b_base, %b_delta : i64
+    %scale = func.call @load_real(%s, %si, %is_float, %is_bfloat) : (buffer, i64, i1, i1) -> (f32)
+    %bias = func.call @load_real(%b, %bi, %is_float, %is_bfloat) : (buffer, i64, i1, i1) -> (f32)
+    %first_k = index.mul %i, %elements_per_step : index
+    %k64 = index.cast %first_k : index to i64
+    %x_delta = scalar.muli %k64, %x_stride : i64
+    %xi = scalar.addi %x_base, %x_delta : i64
+    %word_sum = scf.if %one_element -> (f32) {
+      %activation = func.call @load_real(%x, %xi, %is_float, %is_bfloat) : (buffer, i64, i1, i1) -> (f32)
+      %next = func.call @affine_dot(%activation, %packed, %first_shift, %scale, %bias, %sum) : (f32, i32, i32, f32, f32, f32) -> (f32)
+      scf.yield %next : f32
+    } else {
+      %activations = func.call @load_activations(%x, %xi, %x_stride, %is_float, %is_bfloat) : (buffer, i64, i64, i1, i1) -> (vector<8xf32>)
+      %next = func.call @affine_word(%activations, %packed, %scale, %bias, %sum) : (vector<8xf32>, i32, f32, f32, f32) -> (f32)
+      scf.yield %next : f32
+    }
+    scf.yield %word_sum : f32
+  }
+  %result = func.call @wave_sum(%partial) : (f32) -> (f32)
+  func.return %result : f32
+}
+
+// Select the scalar type before the reduction so its loads have a fixed width.
+func.def device inline @matrix_dot(%x: buffer, %w: buffer, %s: buffer, %b: buffer, %x_base: i64, %x_stride: i64, %w_base: i64, %w_stride: i64, %s_base: i64, %s_stride: i64, %b_base: i64, %b_stride: i64, %inner: index, %elements_per_step: index, %first_shift: i32, %is_float: i1, %is_bfloat: i1) -> (f32) {
+  %true = scalar.constant true : i1
+  %false = scalar.constant false : i1
+  %sum = scf.if %is_float -> (f32) {
+    %dot = func.call @typed_dot(%x, %w, %s, %b, %x_base, %x_stride, %w_base, %w_stride, %s_base, %s_stride, %b_base, %b_stride, %inner, %elements_per_step, %first_shift, %true, %false) : (buffer, buffer, buffer, buffer, i64, i64, i64, i64, i64, i64, i64, i64, index, index, i32, i1, i1) -> (f32)
+    scf.yield %dot : f32
+  } else {
+    %narrow_sum = scf.if %is_bfloat -> (f32) {
+      %dot = func.call @typed_dot(%x, %w, %s, %b, %x_base, %x_stride, %w_base, %w_stride, %s_base, %s_stride, %b_base, %b_stride, %inner, %elements_per_step, %first_shift, %false, %true) : (buffer, buffer, buffer, buffer, i64, i64, i64, i64, i64, i64, i64, i64, index, index, i32, i1, i1) -> (f32)
+      scf.yield %dot : f32
+    } else {
+      %dot = func.call @typed_dot(%x, %w, %s, %b, %x_base, %x_stride, %w_base, %w_stride, %s_base, %s_stride, %b_base, %b_stride, %inner, %elements_per_step, %first_shift, %false, %false) : (buffer, buffer, buffer, buffer, i64, i64, i64, i64, i64, i64, i64, i64, index, index, i32, i1, i1) -> (f32)
+      scf.yield %dot : f32
+    }
+    scf.yield %narrow_sum : f32
+  }
+  func.return %sum : f32
+}
+
+func.def device inline @matrix_lines(%layouts: buffer, %lhs: buffer, %rhs: buffer, %has_layout: i1, %has_gather: i1, %transposed: i1, %batched: i32, %rows: i32, %columns: i32, %inner: i32, %lhs_step: i32, %rhs_step: i32, %batch: i64, %row: i64, %column: i64) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
+  %zero = index.constant 0 : index
+  %unit = index.constant 1 : index
+  %c0 = scalar.constant 0 : i32
+  %c8 = scalar.constant 8 : i32
+  %c64 = scalar.constant 64 : i32
+  %zero64 = scalar.constant 0 : i64
+  %x_batch, %w_batch = scf.if %has_gather -> (i64, i64) {
+    %lhs_slot = index.constant 4 : index
+    %rhs_slot = index.constant 5 : index
+    %left = func.call @gather_index(%lhs, %layouts, %has_layout, %lhs_slot, %batch, %lhs_step) : (buffer, buffer, i1, index, i64, i32) -> (i64)
+    %right = func.call @gather_index(%rhs, %layouts, %has_layout, %rhs_slot, %batch, %rhs_step) : (buffer, buffer, i1, index, i64, i32) -> (i64)
+    scf.yield %left, %right : i64, i64
+  } else {
+    %batched_w = scalar.cmpi ne, %batched, %c0 : i32
+    %w_batch_id = scf.select %batched_w, %batch, %zero64 : i64
+    scf.yield %batch, %w_batch_id : i64, i64
+  }
+  %true = scalar.constant true : i1
+  %x_base, %x_stride = func.call @matrix_line(%layouts, %has_layout, %zero, %x_batch, %rows, %inner, %row, %true) : (buffer, i1, index, i64, i32, i32, i64, i1) -> (i64, i64)
+  %w_rows = scf.select %transposed, %columns, %inner : i32
+  %w_cols = scf.select %transposed, %inner, %columns : i32
+  %words = scalar.divui %w_cols, %c8 : i32
+  %groups_per_row = scalar.divui %w_cols, %c64 : i32
+  %column32 = scalar.trunci %column : i64 to i32
+  %word_column = scalar.divui %column32, %c8 : i32
+  %scale_column = scalar.divui %column32, %c64 : i32
+  %word64 = scalar.extui %word_column : i32 to i64
+  %scale64 = scalar.extui %scale_column : i32 to i64
+  %w_fixed = scf.select %transposed, %column, %word64 : i64
+  %s_fixed = scf.select %transposed, %column, %scale64 : i64
+  %scale_slot = index.constant 2 : index
+  %bias_slot = index.constant 3 : index
+  %w_base, %w_stride = func.call @matrix_line(%layouts, %has_layout, %unit, %w_batch, %w_rows, %words, %w_fixed, %transposed) : (buffer, i1, index, i64, i32, i32, i64, i1) -> (i64, i64)
+  %s_base, %s_stride = func.call @matrix_line(%layouts, %has_layout, %scale_slot, %w_batch, %w_rows, %groups_per_row, %s_fixed, %transposed) : (buffer, i1, index, i64, i32, i32, i64, i1) -> (i64, i64)
+  %b_base, %b_stride = func.call @matrix_line(%layouts, %has_layout, %bias_slot, %w_batch, %w_rows, %groups_per_row, %s_fixed, %transposed) : (buffer, i1, index, i64, i32, i32, i64, i1) -> (i64, i64)
+  func.return %x_base, %x_stride, %w_base, %w_stride, %s_base, %s_stride, %b_base, %b_stride : i64, i64, i64, i64, i64, i64, i64, i64
+}
+
+kernel.def export("qmm_affine4") @qmm_affine4(%groups: index) {
+  %unit = index.constant 1 : index
+  %width = index.constant 128 : index
+  kernel.launch.config workgroups(%groups, %unit, %unit) workgroup_size(%width, %unit, %unit) : index
+} launch(%x: buffer, %weights: buffer, %scales: buffer, %biases: buffer, %lhs: buffer, %rhs: buffer, %layouts: buffer, %out: buffer, %count: i32, %first_low: i32, %first_high: i32, %rows: i32, %columns: i32, %inner: i32, %type: i32, %transpose: i32, %gather: i32, %batched: i32, %lhs_step: i32, %rhs_step: i32, %strided: i32) {
+  %zero = index.constant 0 : index
+  %unit = index.constant 1 : index
+  %four = index.constant 4 : index
+  %c0 = scalar.constant 0 : i32
+  %c2 = scalar.constant 2 : i32
+  %c4 = scalar.constant 4 : i32
+  %c8 = scalar.constant 8 : i32
+  %group = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %item = index.madd %group, %four, %wave : index
+  %item32 = index.cast %item : index to i32
+  %active = scalar.cmpi ult, %item32, %count : i32
+  scf.if %active {
+    %low = scalar.extui %first_low : i32 to i64
+    %high = scalar.extui %first_high : i32 to i64
+    %bits = scalar.constant 32 : i64
+    %upper = scalar.shli %high, %bits : i64
+    %first = scalar.ori %upper, %low : i64
+    %item64 = scalar.extui %item32 : i32 to i64
+    %position = scalar.addi %first, %item64 : i64
+    %is_float = scalar.cmpi eq, %type, %c2 : i32
+    %is_bfloat = scalar.cmpi eq, %type, %c0 : i32
+    %has_input = scalar.cmpi ne, %inner, %c0 : i32
+    %value = scf.if %has_input -> (f32) {
+      %output_row, %column = func.call @divide_by_extent(%position, %columns) : (i64, i32) -> (i64, i64)
+      %batch, %row = func.call @divide_by_extent(%output_row, %rows) : (i64, i32) -> (i64, i64)
+      %has_layout = scalar.cmpi ne, %strided, %c0 : i32
+      %has_gather = scalar.cmpi ne, %gather, %c0 : i32
+      %transposed = scalar.cmpi ne, %transpose, %c0 : i32
+      %true = scalar.constant true : i1
+      %false = scalar.constant false : i1
+      // Resolve the dense or strided layout once for all six bindings.
+      %x_base, %x_stride, %w_base, %w_stride, %s_base, %s_stride, %b_base, %b_stride = scf.if %has_layout -> (i64, i64, i64, i64, i64, i64, i64, i64) {
+        %xb, %xs, %wb, %ws, %sb, %ss, %bb, %bs = func.call @matrix_lines(%layouts, %lhs, %rhs, %true, %has_gather, %transposed, %batched, %rows, %columns, %inner, %lhs_step, %rhs_step, %batch, %row, %column) : (buffer, buffer, buffer, i1, i1, i1, i32, i32, i32, i32, i32, i32, i64, i64, i64) -> (i64, i64, i64, i64, i64, i64, i64, i64)
+        scf.yield %xb, %xs, %wb, %ws, %sb, %ss, %bb, %bs : i64, i64, i64, i64, i64, i64, i64, i64
+      } else {
+        %xb, %xs, %wb, %ws, %sb, %ss, %bb, %bs = func.call @matrix_lines(%layouts, %lhs, %rhs, %false, %has_gather, %transposed, %batched, %rows, %columns, %inner, %lhs_step, %rhs_step, %batch, %row, %column) : (buffer, buffer, buffer, i1, i1, i1, i32, i32, i32, i32, i32, i32, i64, i64, i64) -> (i64, i64, i64, i64, i64, i64, i64, i64)
+        scf.yield %xb, %xs, %wb, %ws, %sb, %ss, %bb, %bs : i64, i64, i64, i64, i64, i64, i64, i64
+      }
+      %column32 = scalar.trunci %column : i64 to i32
+      %inner_dim = scalar.assume %inner [range(%inner, 1, 2147483647)] : i32
+      %inner_count = index.cast %inner_dim : i32 to index
+      %nibbles = index.constant 8 : index
+      %nibble = scalar.remui %column32, %c8 : i32
+      %col_shift = scalar.muli %nibble, %c4 : i32
+      %dot = scf.if %transposed -> (f32) {
+        %sum = func.call @matrix_dot(%x, %weights, %scales, %biases, %x_base, %x_stride, %w_base, %w_stride, %s_base, %s_stride, %b_base, %b_stride, %inner_count, %nibbles, %c0, %is_float, %is_bfloat) : (buffer, buffer, buffer, buffer, i64, i64, i64, i64, i64, i64, i64, i64, index, index, i32, i1, i1) -> (f32)
+        scf.yield %sum : f32
+      } else {
+        %sum = func.call @matrix_dot(%x, %weights, %scales, %biases, %x_base, %x_stride, %w_base, %w_stride, %s_base, %s_stride, %b_base, %b_stride, %inner_count, %unit, %col_shift, %is_float, %is_bfloat) : (buffer, buffer, buffer, buffer, i64, i64, i64, i64, i64, i64, i64, i64, index, index, i32, i1, i1) -> (f32)
+        scf.yield %sum : f32
+      }
+      scf.yield %dot : f32
+    } else {
+      %fzero = scalar.constant 0.0 : f32
+      scf.yield %fzero : f32
+    }
+    %leader = index.cmp eq, %lane, %zero : index
+    scf.if %leader {
+      func.call @store_real(%out, %position, %value, %is_float, %is_bfloat) : (buffer, i64, f32, i1, i1)
+    }
+  }
+  kernel.return
+}
+
+// Standalone dequantization has an observable rounding boundary between
+// multiplication and addition, unlike the fused packed dot product.
+func.def inline @round_real(%value: f32, %is_float: i1, %is_bfloat: i1) -> (f32) {
+  %result = scf.if %is_float -> (f32) {
+    scf.yield %value : f32
+  } else {
+    %half = scalar.fptrunc %value : f32 to f16
+    %bhalf = scalar.fptrunc %value : f32 to bf16
+    %h = scalar.extf %half : f16 to f32
+    %b = scalar.extf %bhalf : bf16 to f32
+    %rounded = scf.select %is_bfloat, %b, %h : f32
+    scf.yield %rounded : f32
+  }
+  func.return %result : f32
+}
+
+kernel.def export("dequantize_affine4") @dequantize_affine4(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%packed: buffer, %scales: buffer, %biases: buffer, %out: buffer, %count: i32, %group_size: i32, %type: i32) {
+  %start = kernel.workitem.dispatch.id<x> : index
+  %groups = kernel.workgroup.count<x> : index
+  %width = kernel.workgroup.size<x> : index
+  %step = index.mul %groups, %width : index
+  %count64 = scalar.extui %count : i32 to i64
+  %n = index.cast %count64 : i64 to index
+  %zero = scalar.constant 0 : i32
+  %two = scalar.constant 2 : i32
+  %three = scalar.constant 3 : i32
+  %four = scalar.constant 4 : i32
+  %seven = scalar.constant 7 : i32
+  %mask = scalar.constant 15 : i32
+  %is_float = scalar.cmpi eq, %type, %two : i32
+  %is_bfloat = scalar.cmpi eq, %type, %zero : i32
+  scf.for %i = [%start to %n step %step] {
+    %i32 = index.cast %i : index to i32
+    %word32 = scalar.shrui %i32, %three : i32
+    %word_index = scalar.extui %word32 : i32 to i64
+    %bits = func.call @load_word(%packed, %word_index) : (buffer, i64) -> (i32)
+    %lane = scalar.andi %i32, %seven : i32
+    %shift = scalar.muli %lane, %four : i32
+    %shifted = scalar.shrui %bits, %shift : i32
+    %q = scalar.andi %shifted, %mask : i32
+    %qf = scalar.uitofp %q : i32 to f32
+    %group = scalar.divui %i32, %group_size : i32
+    %group64 = scalar.extui %group : i32 to i64
+    %scale = func.call @load_real(%scales, %group64, %is_float, %is_bfloat) : (buffer, i64, i1, i1) -> (f32)
+    %bias = func.call @load_real(%biases, %group64, %is_float, %is_bfloat) : (buffer, i64, i1, i1) -> (f32)
+    %product = scalar.mulf %qf, %scale : f32
+    %rounded = func.call @round_real(%product, %is_float, %is_bfloat) : (f32, i1, i1) -> (f32)
+    %sum = scalar.addf %rounded, %bias : f32
+    %position = index.cast %i : index to i64
+    func.call @store_real(%out, %position, %sum, %is_float, %is_bfloat) : (buffer, i64, f32, i1, i1)
+  }
+  kernel.return
+}
+
+kernel.def export("quantize_affine4") @quantize_affine4(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%input: buffer, %packed: buffer, %scales: buffer, %biases: buffer, %count: i32, %group_size: i32, %type: i32) {
+  %start = kernel.workitem.dispatch.id<x> : index
+  %groups = kernel.workgroup.count<x> : index
+  %width = kernel.workgroup.size<x> : index
+  %step = index.mul %groups, %width : index
+  %count64 = scalar.extui %count : i32 to i64
+  %n = index.cast %count64 : i64 to index
+  %size = index.cast %group_size : i32 to index
+  %size64 = scalar.extui %group_size : i32 to i64
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %eight = index.constant 8 : index
+  %c0 = scalar.constant 0 : i32
+  %c2 = scalar.constant 2 : i32
+  %c4 = scalar.constant 4 : i32
+  %word_bytes = scalar.constant 4 : i64
+  %fzero = scalar.constant 0.0 : f32
+  %bins = scalar.constant 15.0 : f32
+  %eps = scalar.constant 1.0e-7 : f32
+  %is_float = scalar.cmpi eq, %type, %c2 : i32
+  %is_bfloat = scalar.cmpi eq, %type, %c0 : i32
+  scf.for %g = [%start to %n step %step] {
+    %group = index.cast %g : index to i64
+    %base = scalar.muli %group, %size64 : i64
+    %first = func.call @load_real(%input, %base, %is_float, %is_bfloat) : (buffer, i64, i1, i1) -> (f32)
+    %min, %max = scf.for %j = [%one to %size step %one](%old_min = %first : f32, %old_max = %first : f32) -> (f32, f32) {
+      %j64 = index.cast %j : index to i64
+      %at = scalar.addi %base, %j64 : i64
+      %value = func.call @load_real(%input, %at, %is_float, %is_bfloat) : (buffer, i64, i1, i1) -> (f32)
+      %next_min = scalar.minnumf %old_min, %value : f32
+      %next_max = scalar.maxnumf %old_max, %value : f32
+      scf.yield %next_min, %next_max : f32, f32
+    }
+    %range = scalar.subf %max, %min : f32
+    %step_size = scalar.divf %range, %bins : f32
+    %magnitude = scalar.maxnumf %step_size, %eps : f32
+    %abs_min = scalar.absf %min : f32
+    %abs_max = scalar.absf %max : f32
+    %use_min = scalar.cmpf ogt, %abs_min, %abs_max : f32
+    %negative = scalar.negf %magnitude : f32
+    %initial_scale = scf.select %use_min, %magnitude, %negative : f32
+    %edge = scf.select %use_min, %min, %max : f32
+    %zero_coordinate = scalar.divf %edge, %initial_scale : f32
+    %q0 = scalar.roundevenf %zero_coordinate : f32
+    %at_zero = scalar.cmpf oeq, %q0, %fzero : f32
+    %adjusted = scalar.divf %edge, %q0 : f32
+    %scale = scf.select %at_zero, %initial_scale, %adjusted : f32
+    %bias = scf.select %at_zero, %fzero, %edge : f32
+    func.call @store_real(%scales, %group, %scale, %is_float, %is_bfloat) : (buffer, i64, f32, i1, i1)
+    func.call @store_real(%biases, %group, %bias, %is_float, %is_bfloat) : (buffer, i64, f32, i1, i1)
+
+    scf.for %j = [%zero to %size step %eight] {
+      %j64 = index.cast %j : index to i64
+      %first = scalar.addi %base, %j64 : i64
+      %word = scf.for %k = [%zero to %eight step %one](%acc = %c0 : i32) -> (i32) unroll {
+        %k64 = index.cast %k : index to i64
+        %position = scalar.addi %first, %k64 : i64
+        %value = func.call @load_real(%input, %position, %is_float, %is_bfloat) : (buffer, i64, i1, i1) -> (f32)
+        %relative = scalar.subf %value, %bias : f32
+        %scaled = scalar.divf %relative, %scale : f32
+        %rounded = scalar.roundevenf %scaled : f32
+        %lower_bound = scalar.maxnumf %rounded, %fzero : f32
+        %clamped = scalar.minnumf %lower_bound, %bins : f32
+        %code = scalar.fptoui %clamped : f32 to i32
+        %lane = index.cast %k : index to i32
+        %shift = scalar.muli %lane, %c4 : i32
+        %bits = scalar.shli %code, %shift : i32
+        %next = scalar.ori %acc, %bits : i32
+        scf.yield %next : i32
+      }
+      %shift = scalar.constant 3 : i64
+      %position = scalar.shrui %first, %shift : i64
+      %at = func.call @byte_offset(%position, %word_bytes) : (i64, i64) -> (offset)
+      %entry = buffer.view %packed[%at] : buffer -> view<1xi32>
+      view.store %word, %entry[0] : i32, view<1xi32>
+    }
+  }
+  kernel.return
+}

@@ -6,10 +6,18 @@
 #include "mlx/backend/gpu/device_info.h"
 #include "mlx/device.h"
 
+#ifdef MLX_BUILD_HRX
+#include "mlx/backend/hrx/runtime.h"
+#endif
+
 namespace mlx::core {
 
 Device& mutable_default_device() {
+#ifdef MLX_BUILD_HRX
+  static Device default_device{Device::gpu};
+#else
   static Device default_device{gpu::is_available() ? Device::gpu : Device::cpu};
+#endif
   return default_device;
 }
 
@@ -18,7 +26,15 @@ const Device& default_device() {
 }
 
 void set_default_device(const Device& d) {
+#ifdef MLX_HRX_ONLY
+  if (d == Device::cpu) {
+    throw std::invalid_argument("[set_default_device] CPU backend is disabled.");
+  }
+#endif
   if (!gpu::is_available() && d == Device::gpu) {
+#ifdef MLX_BUILD_HRX
+    hrx::require_available();
+#endif
     throw std::invalid_argument(
         "[set_default_device] Cannot set gpu device without gpu backend.");
   }

@@ -1,0 +1,851 @@
+// HRX passes buffer bindings followed by 32-bit constants. The typed entries
+// share the f32 computation and specialize the loads and stores at compile time.
+
+// A bounded dispatch walks the full logical range, including buffers over 4 GiB.
+func.def inline @flat_grid() -> (index, index) {
+  %first = kernel.workitem.dispatch.id<x> : index
+  %groups = kernel.workgroup.count<x> : index
+  %width = kernel.workgroup.size<x> : index
+  %step = index.mul %groups, %width : index
+  func.return %first, %step : index, index
+}
+
+func.def inline @unsigned_index(%word: i32) -> (index) {
+  %wide = scalar.extui %word : i32 to i64
+  %value = index.cast %wide : i64 to index
+  func.return %value : index
+}
+
+// Format IDs select only storage and rounding. Each root binds one constant.
+func.def inline @row_offset(%row: index, %stride: i32, %format: i32) -> (offset) {
+  %half = index.constant 2 : index
+  %word = index.constant 4 : index
+  %f32 = scalar.constant 0 : i32
+  %wide = scalar.cmpi eq, %format, %f32 : i32
+  %bytes = scf.select %wide, %word, %half : index
+  %stride_offset = index.cast %stride : i32 to offset
+  %byte_stride = index.scale %bytes, %stride_offset : index, offset -> offset
+  %base = index.scale %row, %byte_stride : index, offset -> offset
+  func.return %base : offset
+}
+
+func.def inline @extend_half(%bits: i16, %format: i32) -> (f32) {
+  %f16 = scalar.constant 1 : i32
+  %is_f16 = scalar.cmpi eq, %format, %f16 : i32
+  %value = scf.if %is_f16 -> (f32) {
+    %half = scalar.bitcast %bits : i16 to f16
+    %wide = scalar.extf %half : f16 to f32
+    scf.yield %wide : f32
+  } else {
+    %half = scalar.bitcast %bits : i16 to bf16
+    %wide = scalar.extf %half : bf16 to f32
+    scf.yield %wide : f32
+  }
+  func.return %value : f32
+}
+
+func.def inline @truncate_half(%value: f32, %format: i32) -> (i16) {
+  %f16 = scalar.constant 1 : i32
+  %is_f16 = scalar.cmpi eq, %format, %f16 : i32
+  %bits = scf.if %is_f16 -> (i16) {
+    %half = scalar.fptrunc %value : f32 to f16
+    %raw = scalar.bitcast %half : f16 to i16
+    scf.yield %raw : i16
+  } else {
+    %half = scalar.fptrunc %value : f32 to bf16
+    %raw = scalar.bitcast %half : bf16 to i16
+    scf.yield %raw : i16
+  }
+  func.return %bits : i16
+}
+
+func.def inline @load_value(%buffer: buffer, %base: offset, %n: index, %position: index, %format: i32) -> (f32) {
+  %i = index.assume %position [range(%position, 0, 4294967295), lt(%position, %n)] : index
+  %f32 = scalar.constant 0 : i32
+  %wide = scalar.cmpi eq, %format, %f32 : i32
+  %value = scf.if %wide -> (f32) {
+    %view = buffer.view %buffer[%base] : buffer -> view<[%n]xf32>
+    %v = view.load %view[%i] : view<[%n]xf32> -> f32
+    scf.yield %v : f32
+  } else {
+    %view = buffer.view %buffer[%base] : buffer -> view<[%n]xi16>
+    %bits = view.load %view[%i] : view<[%n]xi16> -> i16
+    %v = func.call @extend_half(%bits, %format) : (i16, i32) -> (f32)
+    scf.yield %v : f32
+  }
+  func.return %value : f32
+}
+
+func.def inline @store_value(%buffer: buffer, %base: offset, %n: index, %position: index, %value: f32, %format: i32) {
+  %i = index.assume %position [range(%position, 0, 4294967295), lt(%position, %n)] : index
+  %f32 = scalar.constant 0 : i32
+  %wide = scalar.cmpi eq, %format, %f32 : i32
+  scf.if %wide {
+    %view = buffer.view %buffer[%base] : buffer -> view<[%n]xf32>
+    view.store %value, %view[%i] : f32, view<[%n]xf32>
+  } else {
+    %view = buffer.view %buffer[%base] : buffer -> view<[%n]xi16>
+    %bits = func.call @truncate_half(%value, %format) : (f32, i32) -> (i16)
+    view.store %bits, %view[%i] : i16, view<[%n]xi16>
+  }
+  func.return
+}
+
+func.def inline @sigmoid(%x: buffer, %out: buffer, %count: i32, %format: i32) {
+  %base = index.constant 0 : offset
+  %first, %step = func.call @flat_grid() : () -> (index, index)
+  %n = func.call @unsigned_index(%count) : (i32) -> (index)
+  scf.for %i = [%first to %n step %step] {
+    %v = func.call @load_value(%x, %base, %n, %i, %format) : (buffer, offset, index, index, i32) -> (f32)
+    %zero = scalar.constant 0.0 : f32
+    %one = scalar.constant 1.0 : f32
+    %neg_log2e = scalar.constant -1.4426950408889634 : f32
+    %a = scalar.absf %v : f32
+    %scaled = scalar.mulf %a, %neg_log2e : f32
+    %z = scalar.exp2f<afn> %scaled : f32
+    %positive = scalar.cmpf oge, %v, %zero : f32
+    %numerator = scf.select %positive, %one, %z : f32
+    %denominator = scalar.addf %one, %z : f32
+    %result = scalar.divf %numerator, %denominator : f32
+    func.call @store_value(%out, %base, %n, %i, %result, %format) : (buffer, offset, index, index, f32, i32)
+  }
+  func.return
+}
+
+kernel.def export("sigmoid_f32") @sigmoid_f32(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %out: buffer, %count: i32) {
+  %format = scalar.constant 0 : i32
+  func.call @sigmoid(%x, %out, %count, %format) : (buffer, buffer, i32, i32)
+  kernel.return
+}
+
+kernel.def export("sigmoid_f16") @sigmoid_f16(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %out: buffer, %count: i32) {
+  %format = scalar.constant 1 : i32
+  func.call @sigmoid(%x, %out, %count, %format) : (buffer, buffer, i32, i32)
+  kernel.return
+}
+
+kernel.def export("sigmoid_bf16") @sigmoid_bf16(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %out: buffer, %count: i32) {
+  %format = scalar.constant 2 : i32
+  func.call @sigmoid(%x, %out, %count, %format) : (buffer, buffer, i32, i32)
+  kernel.return
+}
+
+// Descending XOR distances preserve the f32 summation order in RMSNorm and attention.
+func.def inline @wave_sum(%value: f32) -> (f32) {
+  %width = scalar.constant 32 : i32
+  %step16 = scalar.constant 16 : i32
+  %peer16, %valid16 = kernel.subgroup.shuffle<xor> %value, %step16, %width : f32, i32, i32
+  %sum16 = scalar.addf %value, %peer16 : f32
+  %step8 = scalar.constant 8 : i32
+  %peer8, %valid8 = kernel.subgroup.shuffle<xor> %sum16, %step8, %width : f32, i32, i32
+  %sum8 = scalar.addf %sum16, %peer8 : f32
+  %step4 = scalar.constant 4 : i32
+  %peer4, %valid4 = kernel.subgroup.shuffle<xor> %sum8, %step4, %width : f32, i32, i32
+  %sum4 = scalar.addf %sum8, %peer4 : f32
+  %step2 = scalar.constant 2 : i32
+  %peer2, %valid2 = kernel.subgroup.shuffle<xor> %sum4, %step2, %width : f32, i32, i32
+  %sum2 = scalar.addf %sum4, %peer2 : f32
+  %step1 = scalar.constant 1 : i32
+  %peer1, %valid1 = kernel.subgroup.shuffle<xor> %sum2, %step1, %width : f32, i32, i32
+  %sum1 = scalar.addf %sum2, %peer1 : f32
+  func.return %sum1 : f32
+}
+
+func.def inline @rms_norm(%x: buffer, %weight: buffer, %out: buffer, %dims: i32, %weight_stride: i32, %eps: f32, %format: i32) {
+  %row = kernel.workgroup.id<x> : index
+  %tid = kernel.workitem.id<x> : index
+  %width = kernel.workgroup.size<x> : index
+  %waves = index.constant 8 : index
+  %origin = index.constant 0 : offset
+  %zero_index = index.constant 0 : index
+  %one = index.constant 1 : index
+  %zero = scalar.constant 0.0 : f32
+  %lane = kernel.subgroup.lane.id : index
+  %wave = kernel.subgroup.id : index
+  %leader = index.cmp eq, %lane, %zero_index : index
+  %first_eight = index.cmp ult, %lane, %waves : index
+  %n = index.cast %dims : i32 to index
+  %row_base = func.call @row_offset(%row, %dims, %format) : (index, i32, i32) -> (offset)
+  %local = scf.for %i = [%tid to %n step %width](%acc = %zero : f32) -> (f32) {
+    %v = func.call @load_value(%x, %row_base, %n, %i, %format) : (buffer, offset, index, index, i32) -> (f32)
+    %next = scalar.fmaf %v, %v, %acc : f32
+    scf.yield %next : f32
+  }
+  %partial = func.call @wave_sum(%local) : (f32) -> (f32)
+  %scratch_bytes = index.constant 32 : offset
+  %scratch = buffer.alloca<workgroup> align(4) %scratch_bytes : buffer
+  %partials = buffer.view %scratch[%origin] : buffer -> view<8xf32>
+  scf.if %leader {
+    view.store %partial, %partials[%wave] : f32, view<8xf32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %input = scf.if %first_eight -> (f32) {
+    %v = view.load %partials[%lane] : view<8xf32> -> f32
+    scf.yield %v : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  %sum = func.call @wave_sum(%input) : (f32) -> (f32)
+  %n_float = scalar.uitofp %dims : i32 to f32
+  %mean = scalar.divf %sum, %n_float : f32
+  %variance = scalar.addf %mean, %eps : f32
+  %inverse = scalar.rsqrtf<afn> %variance : f32
+  %stride = index.cast %weight_stride : i32 to index
+  %scalar_weight = index.cmp eq, %stride, %zero_index : index
+  %weight_n = scf.select %scalar_weight, %one, %n : index
+  scf.for %i = [%tid to %n step %width] {
+    %v = func.call @load_value(%x, %row_base, %n, %i, %format) : (buffer, offset, index, index, i32) -> (f32)
+    %wi = index.mul %i, %stride : index
+    %w = func.call @load_value(%weight, %origin, %weight_n, %wi, %format) : (buffer, offset, index, index, i32) -> (f32)
+    %scaled = scalar.mulf %v, %inverse : f32
+    // MLX rounds the normalized value to the output dtype before weighting.
+    %f32 = scalar.constant 0 : i32
+    %is_narrow = scalar.cmpi ne, %format, %f32 : i32
+    %normalized = scf.if %is_narrow -> (f32) {
+      %narrow = func.call @truncate_half(%scaled, %format) : (f32, i32) -> (i16)
+      %rounded = func.call @extend_half(%narrow, %format) : (i16, i32) -> (f32)
+      scf.yield %rounded : f32
+    } else {
+      scf.yield %scaled : f32
+    }
+    %result = scalar.mulf %normalized, %w : f32
+    func.call @store_value(%out, %row_base, %n, %i, %result, %format) : (buffer, offset, index, index, f32, i32)
+  }
+  func.return
+}
+
+kernel.def export("rms_norm_f32") @rms_norm_f32(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %weight: buffer, %out: buffer, %dims: i32, %weight_stride: i32, %eps: f32) {
+  %format = scalar.constant 0 : i32
+  func.call @rms_norm(%x, %weight, %out, %dims, %weight_stride, %eps, %format) : (buffer, buffer, buffer, i32, i32, f32, i32)
+  kernel.return
+}
+
+kernel.def export("rms_norm_f16") @rms_norm_f16(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %weight: buffer, %out: buffer, %dims: i32, %weight_stride: i32, %eps: f32) {
+  %format = scalar.constant 1 : i32
+  func.call @rms_norm(%x, %weight, %out, %dims, %weight_stride, %eps, %format) : (buffer, buffer, buffer, i32, i32, f32, i32)
+  kernel.return
+}
+
+kernel.def export("rms_norm_bf16") @rms_norm_bf16(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %weight: buffer, %out: buffer, %dims: i32, %weight_stride: i32, %eps: f32) {
+  %format = scalar.constant 2 : i32
+  func.call @rms_norm(%x, %weight, %out, %dims, %weight_stride, %eps, %format) : (buffer, buffer, buffer, i32, i32, f32, i32)
+  kernel.return
+}
+
+// The RoPE angle reduction and polynomial pair adapt the gfx1151 f32 path from
+// ROCm/llvm-project 8f497e0992fb, amd/device-libs/ocml/src/{trigred*,sincos*}F.cl.
+// Copyright (c) 2014-2016 Advanced Micro Devices, Inc. See LICENSE-OCML.txt.
+// Native turn-domain instructions lose quadrant bits at large MLX offsets.
+
+// The incoming multiplier is a 24-bit significand. Each step consumes one
+// base-2^32 digit of 2/pi and forwards the high half to the next step.
+func.def inline @rope_limb(%mantissa: i64, %digit: i64, %carry: i64) -> (i32, i64) {
+  %word_bits = scalar.constant 32 : i64
+  %p = scalar.muli %mantissa, %digit : i64
+  %sum = scalar.addi %p, %carry : i64
+  %word = scalar.trunci %sum : i64 to i32
+  %next = scalar.shrui %sum, %word_bits : i64
+  func.return %word, %next : i32, i64
+}
+
+// Shift a two-word window up. Shifts by zero reproduce its high word.
+func.def inline @rope_left_window(%hi: i32, %lo: i32, %shift: i32) -> (i32) {
+  %c1 = scalar.constant 1 : i32
+  %c31 = scalar.constant 31 : i32
+  %remaining = scalar.subi %c31, %shift : i32
+  %upper = scalar.shli %hi, %shift : i32
+  %lo_top = scalar.shrui %lo, %c1 : i32
+  %lower = scalar.shrui %lo_top, %remaining : i32
+  %window = scalar.ori %upper, %lower : i32
+  func.return %window : i32
+}
+
+// A right funnel shift takes the low five bits of the shift count.
+func.def inline @rope_right_window(%hi: i32, %lo: i32, %count: i32) -> (i32) {
+  %c1 = scalar.constant 1 : i32
+  %c31 = scalar.constant 31 : i32
+  %shift = scalar.andi %count, %c31 : i32
+  %remaining = scalar.subi %c31, %shift : i32
+  %lower = scalar.shrui %lo, %shift : i32
+  %hi_bottom = scalar.shli %hi, %c1 : i32
+  %upper = scalar.shli %hi_bottom, %remaining : i32
+  %window = scalar.ori %upper, %lower : i32
+  func.return %window : i32
+}
+
+// Return the signed remainder relative to the nearest multiple of pi/2
+// and its quadrant, using OCML's 224-bit 2/pi reduction.
+func.def inline @rope_reduce_large(%abs_bits: i32) -> (f32, i32) {
+  %fraction_mask = scalar.constant 8388607 : i32
+  %implicit_one = scalar.constant 8388608 : i32
+  %fraction = scalar.andi %abs_bits, %fraction_mask : i32
+  %significand = scalar.ori %fraction, %implicit_one : i32
+  %mantissa = scalar.extui %significand : i32 to i64
+  %initial = scalar.constant 0 : i64
+  %digit0 = scalar.constant 4266746795 : i64
+  %word0, %carry0 = func.call @rope_limb(%mantissa, %digit0, %initial) : (i64, i64, i64) -> (i32, i64)
+  %digit1 = scalar.constant 1011060801 : i64
+  %word1, %carry1 = func.call @rope_limb(%mantissa, %digit1, %carry0) : (i64, i64, i64) -> (i32, i64)
+  %digit2 = scalar.constant 3680671129 : i64
+  %word2, %carry2 = func.call @rope_limb(%mantissa, %digit2, %carry1) : (i64, i64, i64) -> (i32, i64)
+  %digit3 = scalar.constant 4113882560 : i64
+  %word3, %carry3 = func.call @rope_limb(%mantissa, %digit3, %carry2) : (i64, i64, i64) -> (i32, i64)
+  %digit4 = scalar.constant 4230436817 : i64
+  %word4, %carry4 = func.call @rope_limb(%mantissa, %digit4, %carry3) : (i64, i64, i64) -> (i32, i64)
+  %digit5 = scalar.constant 1313084713 : i64
+  %word5, %carry5 = func.call @rope_limb(%mantissa, %digit5, %carry4) : (i64, i64, i64) -> (i32, i64)
+  %digit6 = scalar.constant 2734261102 : i64
+  %word6, %carry6 = func.call @rope_limb(%mantissa, %digit6, %carry5) : (i64, i64, i64) -> (i32, i64)
+  %word7 = scalar.trunci %carry6 : i64 to i32
+  %c23 = scalar.constant 23 : i32
+  %offset_bias = scalar.constant 120 : i32
+  %biased_exponent = scalar.shrui %abs_bits, %c23 : i32
+  %phase_offset = scalar.subi %biased_exponent, %offset_bias : i32
+  %c64 = scalar.constant 64 : i32
+  %c32 = scalar.constant 32 : i32
+  %c31 = scalar.constant 31 : i32
+  %c0 = scalar.constant 0 : i32
+  %pair_skip = scalar.cmpi uge, %phase_offset, %c64 : i32
+  %pair0 = scf.select %pair_skip, %word5, %word7 : i32
+  %pair1 = scf.select %pair_skip, %word4, %word6 : i32
+  %pair2 = scf.select %pair_skip, %word3, %word5 : i32
+  %pair3 = scf.select %pair_skip, %word2, %word4 : i32
+  %pair4 = scf.select %pair_skip, %word1, %word3 : i32
+  %pair5 = scf.select %pair_skip, %word0, %word2 : i32
+  %pair_bits = scf.select %pair_skip, %c64, %c0 : i32
+  %pair_offset = scalar.subi %phase_offset, %pair_bits : i32
+  %first_skip = scalar.cmpi uge, %pair_offset, %c32 : i32
+  %first0 = scf.select %first_skip, %pair1, %pair0 : i32
+  %first1 = scf.select %first_skip, %pair2, %pair1 : i32
+  %first2 = scf.select %first_skip, %pair3, %pair2 : i32
+  %first3 = scf.select %first_skip, %pair4, %pair3 : i32
+  %first4 = scf.select %first_skip, %pair5, %pair4 : i32
+  %first_bits = scf.select %first_skip, %c32, %c0 : i32
+  %first_offset = scalar.subi %pair_offset, %first_bits : i32
+  %last_skip = scalar.cmpi uge, %first_offset, %c32 : i32
+  %last0 = scf.select %last_skip, %first1, %first0 : i32
+  %last1 = scf.select %last_skip, %first2, %first1 : i32
+  %last2 = scf.select %last_skip, %first3, %first2 : i32
+  %last3 = scf.select %last_skip, %first4, %first3 : i32
+  %last_bits = scf.select %last_skip, %c32, %c0 : i32
+  %last_offset = scalar.subi %first_offset, %last_bits : i32
+  %window0 = func.call @rope_left_window(%last0, %last1, %last_offset) : (i32, i32, i32) -> (i32)
+  %window1 = func.call @rope_left_window(%last1, %last2, %last_offset) : (i32, i32, i32) -> (i32)
+  %window2 = func.call @rope_left_window(%last2, %last3, %last_offset) : (i32, i32, i32) -> (i32)
+  %c29 = scalar.constant 29 : i32
+  %c30 = scalar.constant 30 : i32
+  %c1 = scalar.constant 1 : i32
+  %c2 = scalar.constant 2 : i32
+  %c3 = scalar.constant 3 : i32
+  %c9 = scalar.constant 9 : i32
+  %octant = scalar.shrui %window0, %c29 : i32
+  %round_up = scalar.andi %octant, %c1 : i32
+  %invert = scalar.subi %c0, %round_up : i32
+  %sign = scalar.shli %round_up, %c31 : i32
+  %truncated_quadrant = scalar.shrui %window0, %c30 : i32
+  %rounded_quadrant = scalar.addi %truncated_quadrant, %round_up : i32
+  %quadrant = scalar.andi %rounded_quadrant, %c3 : i32
+  %fragment0 = func.call @rope_left_window(%window0, %window1, %c2) : (i32, i32, i32) -> (i32)
+  %frac0 = scalar.xori %fragment0, %invert : i32
+  %fragment1 = func.call @rope_left_window(%window1, %window2, %c2) : (i32, i32, i32) -> (i32)
+  %frac1 = scalar.xori %fragment1, %invert : i32
+  %fragment2 = func.call @rope_left_window(%window2, %last3, %c2) : (i32, i32, i32) -> (i32)
+  %frac2 = scalar.xori %fragment2, %invert : i32
+  %leading = scalar.ctlzi %frac0 : i32
+  %shift = scalar.subi %c31, %leading : i32
+  %aligned0 = func.call @rope_right_window(%frac0, %frac1, %shift) : (i32, i32, i32) -> (i32)
+  %aligned1 = func.call @rope_right_window(%frac1, %frac2, %shift) : (i32, i32, i32) -> (i32)
+  %high_exponent_loss = scalar.shli %leading, %c23 : i32
+  %high_mantissa = scalar.shrui %aligned0, %c9 : i32
+  %high_base = scalar.constant 1056964608 : i32
+  %high_adjusted = scalar.subi %high_mantissa, %high_exponent_loss : i32
+  %high_bits_abs = scalar.addi %high_base, %high_adjusted : i32
+  %high_bits = scalar.ori %high_bits_abs, %sign : i32
+  %high = scalar.bitcast %high_bits : i32 to f32
+  %next = func.call @rope_left_window(%aligned0, %aligned1, %c23) : (i32, i32, i32) -> (i32)
+  %next_leading = scalar.ctlzi %next : i32
+  %next_shift = scalar.subi %c31, %next_leading : i32
+  %aligned2 = func.call @rope_right_window(%next, %aligned1, %next_shift) : (i32, i32, i32) -> (i32)
+  %total_leading = scalar.addi %leading, %next_leading : i32
+  %low_exponent_loss = scalar.shli %total_leading, %c23 : i32
+  %low_mantissa = scalar.shrui %aligned2, %c9 : i32
+  %low_base = scalar.constant 855638016 : i32
+  %low_adjusted = scalar.subi %low_mantissa, %low_exponent_loss : i32
+  %low_bits_abs = scalar.addi %low_base, %low_adjusted : i32
+  %low_bits = scalar.ori %low_bits_abs, %sign : i32
+  %low = scalar.bitcast %low_bits : i32 to f32
+  %pio2_head = scalar.constant 1.5707962513 : f32
+  %pio2_tail = scalar.constant 7.54978941586e-08 : f32
+  %p = scalar.mulf %high, %pio2_head : f32
+  %neg_p = scalar.negf %p : f32
+  %error = scalar.fmaf %high, %pio2_head, %neg_p : f32
+  %correction = scalar.fmaf %high, %pio2_tail, %error : f32
+  %tail = scalar.fmaf %low, %pio2_head, %correction : f32
+  %reduced = scalar.addf %p, %tail : f32
+  func.return %reduced, %quadrant : f32, i32
+}
+
+func.def inline @rope_sincos(%angle: f32) -> (f32, f32) {
+  %bits = scalar.bitcast %angle : f32 to i32
+  %magnitude_mask = scalar.constant 2147483647 : i32
+  %abs_bits = scalar.andi %bits, %magnitude_mask : i32
+  %abs = scalar.bitcast %abs_bits : i32 to f32
+  %threshold = scalar.constant 1207959552 : i32
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c3 = scalar.constant 3 : i32
+  %c30 = scalar.constant 30 : i32
+  %c31 = scalar.constant 31 : i32
+  %small = scalar.cmpi ult, %abs_bits, %threshold : i32
+  %r, %q = scf.if %small -> (f32, i32) {
+    %inv_pio2 = scalar.constant 0.636619746685 : f32
+    %scaled = scalar.mulf %abs, %inv_pio2 : f32
+    %n = scalar.roundevenf %scaled : f32
+    %ni = scalar.fptosi %n : f32 to i32
+    %quadrant = scalar.andi %ni, %c3 : i32
+    %n1 = scalar.constant -1.5707962513 : f32
+    %n2 = scalar.constant -7.54978941586e-08 : f32
+    %n3 = scalar.constant -5.39030252996e-15 : f32
+    %r1 = scalar.fmaf %n, %n1, %abs : f32
+    %r2 = scalar.fmaf %n, %n2, %r1 : f32
+    %reduced = scalar.fmaf %n, %n3, %r2 : f32
+    scf.yield %reduced, %quadrant : f32, i32
+  } else {
+    %reduced, %quadrant = func.call @rope_reduce_large(%abs_bits) : (i32) -> (f32, i32)
+    scf.yield %reduced, %quadrant : f32, i32
+  }
+  %rr = scalar.mulf %r, %r : f32
+  %sin7 = scalar.constant -0.000194644584553 : f32
+  %sin5 = scalar.constant 0.00833171978593 : f32
+  %sin3 = scalar.constant -0.166666463017 : f32
+  %s5 = scalar.fmaf %rr, %sin7, %sin5 : f32
+  %s3 = scalar.fmaf %rr, %s5, %sin3 : f32
+  %s1 = scalar.mulf %rr, %s3 : f32
+  %reduced_sin = scalar.fmaf %r, %s1, %r : f32
+  %cos8 = scalar.constant 2.56687417277e-05 : f32
+  %cos6 = scalar.constant -0.00139091105666 : f32
+  %cos4 = scalar.constant 0.0416679047048 : f32
+  %cos2 = scalar.constant -0.500000238419 : f32
+  %one = scalar.constant 1.0 : f32
+  %c6 = scalar.fmaf %rr, %cos8, %cos6 : f32
+  %c4 = scalar.fmaf %rr, %c6, %cos4 : f32
+  %c2p = scalar.fmaf %rr, %c4, %cos2 : f32
+  %reduced_cos = scalar.fmaf %rr, %c2p, %one : f32
+  %rs = scalar.bitcast %reduced_sin : f32 to i32
+  %rc = scalar.bitcast %reduced_cos : f32 to i32
+  %parity = scalar.andi %q, %c1 : i32
+  %even = scalar.cmpi eq, %parity, %c0 : i32
+  %s_abs = scf.select %even, %rs, %rc : i32
+  %c_abs = scf.select %even, %rc, %rs : i32
+  %sign_bit = scalar.constant -2147483648 : i32
+  %input_sign = scalar.andi %bits, %sign_bit : i32
+  %q_shift = scalar.shli %q, %c30 : i32
+  %q_sign = scalar.andi %q_shift, %sign_bit : i32
+  %s_sign = scalar.xori %q_sign, %input_sign : i32
+  %c_swap_sign = scalar.shli %parity, %c31 : i32
+  %c_sign = scalar.xori %q_sign, %c_swap_sign : i32
+  %s_bits = scalar.xori %s_abs, %s_sign : i32
+  %c_bits = scalar.xori %c_abs, %c_sign : i32
+  %inf = scalar.constant 2139095040 : i32
+  %nan = scalar.constant 2143289344 : i32
+  %finite = scalar.cmpi ult, %abs_bits, %inf : i32
+  %s_final = scf.select %finite, %s_bits, %nan : i32
+  %c_final = scf.select %finite, %c_bits, %nan : i32
+  %s = scalar.bitcast %s_final : i32 to f32
+  %c = scalar.bitcast %c_final : i32 to f32
+  func.return %s, %c : f32, f32
+}
+
+func.def inline @rope(%x: buffer, %offset: buffer, %freqs: buffer, %out: buffer, %count: i32, %dims: i32, %half_rotary: i32, %seq_len: i32, %traditional: i32, %custom_freqs: i32, %unsigned_offset: i32, %scale: f32, %log2_inv_base: f32, %format: i32) {
+  %first, %step = func.call @flat_grid() : () -> (index, index)
+  %work = func.call @unsigned_index(%count) : (i32) -> (index)
+  scf.for %i = [%first to %work step %step] {
+    %i32 = index.cast %i : index to i32
+    // One workitem owns a rotary pair or copies one trailing feature.
+    %per_row = scalar.subi %dims, %half_rotary : i32
+    %row32 = scalar.divui %i32, %per_row : i32
+    %j32 = scalar.remui %i32, %per_row : i32
+    %row = func.call @unsigned_index(%row32) : (i32) -> (index)
+    %j = index.cast %j32 : i32 to index
+    %n = index.cast %dims : i32 to index
+    %half = index.cast %half_rotary : i32 to index
+    %base = func.call @row_offset(%row, %dims, %format) : (index, i32, i32) -> (offset)
+    %rotate = scalar.cmpi ult, %j32, %half_rotary : i32
+    scf.if %rotate {
+      %origin = index.constant 0 : offset
+      %zero = scalar.constant 0 : i32
+      %one = scalar.constant 1.0 : f32
+      %one_index = index.constant 1 : index
+      %offset_view = buffer.view %offset[%origin] : buffer -> view<1xi32>
+      %offset_word = view.load %offset_view[0] : view<1xi32> -> i32
+      %signed_pos = scalar.sitofp %offset_word : i32 to f32
+      %unsigned_pos = scalar.uitofp %offset_word : i32 to f32
+      %is_unsigned = scalar.cmpi ne, %unsigned_offset, %zero : i32
+      %position = scf.select %is_unsigned, %unsigned_pos, %signed_pos : f32
+      %custom = scalar.cmpi ne, %custom_freqs, %zero : i32
+      %inv = scf.if %custom -> (f32) {
+        %fview = buffer.view %freqs[%origin] : buffer -> view<[%half]xf32>
+        %freq_index = index.assume %j [range(%j, 0, 2147483647), lt(%j, %half)] : index
+        %f = view.load %fview[%freq_index] : view<[%half]xf32> -> f32
+        %recip = scalar.divf %one, %f : f32
+        scf.yield %recip : f32
+      } else {
+        %pair = scalar.uitofp %j32 : i32 to f32
+        %exponent = scalar.mulf %pair, %log2_inv_base : f32
+        %f = scalar.exp2f<afn> %exponent : f32
+        scf.yield %f : f32
+      }
+      %seq_index = scalar.remui %row32, %seq_len : i32
+      %time = scalar.uitofp %seq_index : i32 to f32
+      %pos = scalar.addf %position, %time : f32
+      %scaled = scalar.mulf %pos, %scale : f32
+      %theta = scalar.mulf %scaled, %inv : f32
+      %sine, %cosine = func.call @rope_sincos(%theta) : (f32) -> (f32, f32)
+      %interleaved = scalar.cmpi ne, %traditional, %zero : i32
+      %double_j = index.add %j, %j : index
+      %a_index = scf.select %interleaved, %double_j, %j : index
+      %separation = scf.select %interleaved, %one_index, %half : index
+      %b_index = index.add %a_index, %separation : index
+      %a = func.call @load_value(%x, %base, %n, %a_index, %format) : (buffer, offset, index, index, i32) -> (f32)
+      %b = func.call @load_value(%x, %base, %n, %b_index, %format) : (buffer, offset, index, index, i32) -> (f32)
+      %b_sin = scalar.mulf %b, %sine : f32
+      %neg_b_sin = scalar.negf %b_sin : f32
+      %b_cos = scalar.mulf %b, %cosine : f32
+      %rot_a = scalar.fmaf %a, %cosine, %neg_b_sin : f32
+      %rot_b = scalar.fmaf %a, %sine, %b_cos : f32
+      func.call @store_value(%out, %base, %n, %a_index, %rot_a, %format) : (buffer, offset, index, index, f32, i32)
+      func.call @store_value(%out, %base, %n, %b_index, %rot_b, %format) : (buffer, offset, index, index, f32, i32)
+    } else {
+      %tail = index.add %j, %half : index
+      %d = index.assume %tail [range(%tail, 0, 2147483647), lt(%tail, %n)] : index
+      %f32 = scalar.constant 0 : i32
+      %is_narrow = scalar.cmpi ne, %format, %f32 : i32
+      scf.if %is_narrow {
+        %src = buffer.view %x[%base] : buffer -> view<[%n]xi16>
+        %dst = buffer.view %out[%base] : buffer -> view<[%n]xi16>
+        %value = view.load %src[%d] : view<[%n]xi16> -> i16
+        view.store %value, %dst[%d] : i16, view<[%n]xi16>
+      } else {
+        %src = buffer.view %x[%base] : buffer -> view<[%n]xf32>
+        %dst = buffer.view %out[%base] : buffer -> view<[%n]xf32>
+        %value = view.load %src[%d] : view<[%n]xf32> -> f32
+        view.store %value, %dst[%d] : f32, view<[%n]xf32>
+      }
+    }
+  }
+  func.return
+}
+
+kernel.def export("rope_f32") @rope_f32(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %offset: buffer, %freqs: buffer, %out: buffer, %count: i32, %dims: i32, %half_rotary: i32, %seq_len: i32, %traditional: i32, %custom_freqs: i32, %unsigned_offset: i32, %scale: f32, %log2_inv_base: f32) {
+  %format = scalar.constant 0 : i32
+  func.call @rope(%x, %offset, %freqs, %out, %count, %dims, %half_rotary, %seq_len, %traditional, %custom_freqs, %unsigned_offset, %scale, %log2_inv_base, %format) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, f32, f32, i32)
+  kernel.return
+}
+
+kernel.def export("rope_f16") @rope_f16(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %offset: buffer, %freqs: buffer, %out: buffer, %count: i32, %dims: i32, %half_rotary: i32, %seq_len: i32, %traditional: i32, %custom_freqs: i32, %unsigned_offset: i32, %scale: f32, %log2_inv_base: f32) {
+  %format = scalar.constant 1 : i32
+  func.call @rope(%x, %offset, %freqs, %out, %count, %dims, %half_rotary, %seq_len, %traditional, %custom_freqs, %unsigned_offset, %scale, %log2_inv_base, %format) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, f32, f32, i32)
+  kernel.return
+}
+
+kernel.def export("rope_bf16") @rope_bf16(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%x: buffer, %offset: buffer, %freqs: buffer, %out: buffer, %count: i32, %dims: i32, %half_rotary: i32, %seq_len: i32, %traditional: i32, %custom_freqs: i32, %unsigned_offset: i32, %scale: f32, %log2_inv_base: f32) {
+  %format = scalar.constant 2 : i32
+  func.call @rope(%x, %offset, %freqs, %out, %count, %dims, %half_rotary, %seq_len, %traditional, %custom_freqs, %unsigned_offset, %scale, %log2_inv_base, %format) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, f32, f32, i32)
+  kernel.return
+}
+
+// A token advances the running maximum, denominator, and weighted values.
+// Keeping this update in history order also handles a partially filled tile.
+func.def inline @softmax_step(%old_max: f32, %old_mass: f32, %score: f32) -> (f32, f32, f32, f32) {
+  %next_max = scalar.maxnumf %old_max, %score : f32
+  %old_delta = scalar.subf %old_max, %next_max : f32
+  %score_delta = scalar.subf %score, %next_max : f32
+  %carry = scalar.expf<afn> %old_delta : f32
+  %weight = scalar.expf<afn> %score_delta : f32
+  %next_mass = scalar.fmaf %carry, %old_mass, %weight : f32
+  func.return %next_max, %next_mass, %carry, %weight : f32, f32, f32, f32
+}
+
+func.def inline @normalize_attention(%weighted: f32, %mass: f32) -> (f32) {
+  %zero = scalar.constant 0.0 : f32
+  %nonempty = scalar.cmpf ogt, %mass, %zero : f32
+  %ratio = scalar.divf %weighted, %mass : f32
+  %result = scf.select %nonempty, %ratio, %zero : f32
+  func.return %result : f32
+}
+
+// Workgroups are indexed by (query head, query position). The valid KV
+// prefix depends on the position within a right-aligned causal query chunk.
+func.def inline @attention_rows(%dims: i32, %q_tokens: i32, %kv_tokens: i32, %heads_per_kv: i32, %q_head_stride: i32, %q_time_stride: i32, %k_head_stride: i32, %v_head_stride: i32, %causal: i32, %format: i32) -> (offset, offset, offset, offset, index) {
+  %row = kernel.workgroup.id<x> : index
+  %row32 = index.cast %row : index to i32
+  %head32, %query32 = scalar.divremui %row32, %q_tokens : i32
+  %kv_head32 = scalar.divui %head32, %heads_per_kv : i32
+  %head = index.cast %head32 : i32 to index
+  %query = index.cast %query32 : i32 to index
+  %kv_head = index.cast %kv_head32 : i32 to index
+  %q_head = func.call @row_offset(%head, %q_head_stride, %format) : (index, i32, i32) -> (offset)
+  %q_time = func.call @row_offset(%query, %q_time_stride, %format) : (index, i32, i32) -> (offset)
+  %q_base = index.add %q_head, %q_time : offset
+  %k_base = func.call @row_offset(%kv_head, %k_head_stride, %format) : (index, i32, i32) -> (offset)
+  %v_base = func.call @row_offset(%kv_head, %v_head_stride, %format) : (index, i32, i32) -> (offset)
+  %out_base = func.call @row_offset(%row, %dims, %format) : (index, i32, i32) -> (offset)
+
+  %zero = scalar.constant 0 : i32
+  %one = scalar.constant 1 : i32
+  %after_query = scalar.subi %q_tokens, %query32 : i32
+  %future = scalar.subi %after_query, %one : i32
+  %causal_length = scalar.subi %kv_tokens, %future : i32
+  %positive = scalar.cmpi sgt, %causal_length, %zero : i32
+  %valid = scf.select %positive, %causal_length, %zero : i32
+  %use_mask = scalar.cmpi ne, %causal, %zero : i32
+  %length32 = scf.select %use_mask, %valid, %kv_tokens : i32
+  %length = index.cast %length32 : i32 to index
+  func.return %q_base, %k_base, %v_base, %out_base, %length : offset, offset, offset, offset, index
+}
+
+func.def inline @attention_head(%q: buffer, %k: buffer, %v: buffer, %out: buffer, %dims: i32, %q_tokens: i32, %kv_tokens: i32, %heads_per_kv: i32, %q_head_stride: i32, %q_time_stride: i32, %k_head_stride: i32, %k_time_stride: i32, %v_head_stride: i32, %v_time_stride: i32, %causal: i32, %scale: f32, %format: i32) {
+  %q_base, %k_base, %v_base, %out_base, %length = func.call @attention_rows(%dims, %q_tokens, %kv_tokens, %heads_per_kv, %q_head_stride, %q_time_stride, %k_head_stride, %v_head_stride, %causal, %format) : (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32) -> (offset, offset, offset, offset, index)
+  %zero = scalar.constant 0.0 : f32
+  %neg_inf_bits = scalar.constant -8388608 : i32
+  %neg_inf = scalar.bitcast %neg_inf_bits : i32 to f32
+  %start = index.constant 0 : index
+  %one = index.constant 1 : index
+  %wave_width = index.constant 32 : index
+  %n = index.cast %dims : i32 to index
+  %lane = kernel.workitem.id<x> : index
+  %slots = index.constant 8 : index
+  %zeros = vector.splat %zero : vector<8xf32>
+  %query = scf.for %j = [%start to %slots step %one](%fragment = %zeros : vector<8xf32>) -> (vector<8xf32>) unroll {
+    %d = index.madd %j, %wave_width, %lane : index
+    %active = index.cmp ult, %d, %n : index
+    %value = scf.if %active -> (f32) {
+      %qv = func.call @load_value(%q, %q_base, %n, %d, %format) : (buffer, offset, index, index, i32) -> (f32)
+      %scaled = scalar.mulf %scale, %qv : f32
+      scf.yield %scaled : f32
+    } else {
+      scf.yield %zero : f32
+    }
+    %next = vector.insert %value into %fragment[%j] : f32, vector<8xf32>
+    scf.yield %next : vector<8xf32>
+  }
+  %final_max, %mass, %weighted = scf.for %t = [%start to %length step %one](%old_max = %neg_inf : f32, %old_mass = %zero : f32, %old_values = %zeros : vector<8xf32>) -> (f32, f32, vector<8xf32>) {
+    %k_offset = func.call @row_offset(%t, %k_time_stride, %format) : (index, i32, i32) -> (offset)
+    %key = index.add %k_base, %k_offset : offset
+    %partial = scf.for %j = [%start to %slots step %one](%dot = %zero : f32) -> (f32) unroll {
+      %d = index.madd %j, %wave_width, %lane : index
+      %active = index.cmp ult, %d, %n : index
+      %next = scf.if %active -> (f32) {
+        %qv = vector.extract %query[%j] : vector<8xf32> -> f32
+        %kv = func.call @load_value(%k, %key, %n, %d, %format) : (buffer, offset, index, index, i32) -> (f32)
+        %sum = scalar.fmaf %qv, %kv, %dot : f32
+        scf.yield %sum : f32
+      } else {
+        scf.yield %dot : f32
+      }
+      scf.yield %next : f32
+    }
+    %score = func.call @wave_sum(%partial) : (f32) -> (f32)
+    %visible = scalar.cmpf une, %score, %neg_inf : f32
+    %max_t, %mass_t, %values_t = scf.if %visible -> (f32, f32, vector<8xf32>) {
+      %next_max, %next_mass, %carry, %weight = func.call @softmax_step(%old_max, %old_mass, %score) : (f32, f32, f32) -> (f32, f32, f32, f32)
+      %v_offset = func.call @row_offset(%t, %v_time_stride, %format) : (index, i32, i32) -> (offset)
+      %value_base = index.add %v_base, %v_offset : offset
+      %next_values = scf.for %j = [%start to %slots step %one](%fragment = %old_values : vector<8xf32>) -> (vector<8xf32>) unroll {
+        %d = index.madd %j, %wave_width, %lane : index
+        %active = index.cmp ult, %d, %n : index
+        %next_fragment = scf.if %active -> (vector<8xf32>) {
+          %value = func.call @load_value(%v, %value_base, %n, %d, %format) : (buffer, offset, index, index, i32) -> (f32)
+          %contribution = scalar.mulf %weight, %value : f32
+          %prior = vector.extract %old_values[%j] : vector<8xf32> -> f32
+          %acc = scalar.fmaf %carry, %prior, %contribution : f32
+          %updated = vector.insert %acc into %fragment[%j] : f32, vector<8xf32>
+          scf.yield %updated : vector<8xf32>
+        } else {
+          scf.yield %fragment : vector<8xf32>
+        }
+        scf.yield %next_fragment : vector<8xf32>
+      }
+      scf.yield %next_max, %next_mass, %next_values : f32, f32, vector<8xf32>
+    } else {
+      scf.yield %old_max, %old_mass, %old_values : f32, f32, vector<8xf32>
+    }
+    scf.yield %max_t, %mass_t, %values_t : f32, f32, vector<8xf32>
+  }
+  scf.for %j = [%start to %slots step %one] unroll {
+    %d = index.madd %j, %wave_width, %lane : index
+    %active = index.cmp ult, %d, %n : index
+    scf.if %active {
+      %acc = vector.extract %weighted[%j] : vector<8xf32> -> f32
+      %result = func.call @normalize_attention(%acc, %mass) : (f32, f32) -> (f32)
+      func.call @store_value(%out, %out_base, %n, %d, %result, %format) : (buffer, offset, index, index, f32, i32)
+    }
+  }
+  func.return
+}
+
+kernel.def export("attention_f16") @attention_f16(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%q: buffer, %k: buffer, %v: buffer, %out: buffer, %dims: i32, %q_tokens: i32, %kv_tokens: i32, %heads_per_kv: i32, %q_head_stride: i32, %q_time_stride: i32, %k_head_stride: i32, %k_time_stride: i32, %v_head_stride: i32, %v_time_stride: i32, %causal: i32, %scale: f32) {
+  %format = scalar.constant 1 : i32
+  func.call @attention_head(%q, %k, %v, %out, %dims, %q_tokens, %kv_tokens, %heads_per_kv, %q_head_stride, %q_time_stride, %k_head_stride, %k_time_stride, %v_head_stride, %v_time_stride, %causal, %scale, %format) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, f32, i32)
+  kernel.return
+}
+
+kernel.def export("attention_bf16") @attention_bf16(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%q: buffer, %k: buffer, %v: buffer, %out: buffer, %dims: i32, %q_tokens: i32, %kv_tokens: i32, %heads_per_kv: i32, %q_head_stride: i32, %q_time_stride: i32, %k_head_stride: i32, %k_time_stride: i32, %v_head_stride: i32, %v_time_stride: i32, %causal: i32, %scale: f32) {
+  %format = scalar.constant 2 : i32
+  func.call @attention_head(%q, %k, %v, %out, %dims, %q_tokens, %kv_tokens, %heads_per_kv, %q_head_stride, %q_time_stride, %k_head_stride, %k_time_stride, %v_head_stride, %v_time_stride, %causal, %scale, %format) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, f32, i32)
+  kernel.return
+}
+
+kernel.def export("attention_f32") @attention_f32(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%q: buffer, %k: buffer, %v: buffer, %out: buffer, %dims: i32, %q_tokens: i32, %kv_tokens: i32, %heads_per_kv: i32, %q_head_stride: i32, %q_time_stride: i32, %k_head_stride: i32, %k_time_stride: i32, %v_head_stride: i32, %v_time_stride: i32, %causal: i32, %scale: f32) {
+  %format = scalar.constant 0 : i32
+  func.call @attention_head(%q, %k, %v, %out, %dims, %q_tokens, %kv_tokens, %heads_per_kv, %q_head_stride, %q_time_stride, %k_head_stride, %k_time_stride, %v_head_stride, %v_time_stride, %causal, %scale, %format) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, f32, i32)
+  kernel.return
+}
+
+func.def inline @attention_tiled(%q: buffer, %k: buffer, %v: buffer, %out: buffer, %dims: i32, %q_tokens: i32, %kv_tokens: i32, %heads_per_kv: i32, %q_head_stride: i32, %q_time_stride: i32, %k_head_stride: i32, %k_time_stride: i32, %v_head_stride: i32, %v_time_stride: i32, %causal: i32, %scale: f32, %format: i32) {
+  %q_base, %k_base, %v_base, %out_base, %length = func.call @attention_rows(%dims, %q_tokens, %kv_tokens, %heads_per_kv, %q_head_stride, %q_time_stride, %k_head_stride, %v_head_stride, %causal, %format) : (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32) -> (offset, offset, offset, offset, index)
+  %zero = scalar.constant 0.0 : f32
+  %neg_inf_bits = scalar.constant -8388608 : i32
+  %neg_inf = scalar.bitcast %neg_inf_bits : i32 to f32
+  %start = index.constant 0 : index
+  %one = index.constant 1 : index
+  %wave_width = index.constant 32 : index
+  %tid = kernel.workitem.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %wave = kernel.subgroup.id : index
+  %leader = index.cmp eq, %lane, %start : index
+  %n = index.constant 128 : index
+  %four = index.constant 4 : index
+  %tile = index.constant 32 : index
+  %origin = index.constant 0 : offset
+  %score_bytes = index.constant 128 : offset
+  %value_bytes = index.constant 8192 : offset
+  %score_storage = buffer.alloca<workgroup> align(4) %score_bytes : buffer
+  %value_storage = buffer.alloca<workgroup> align(4) %value_bytes : buffer
+  %scores = buffer.view %score_storage[%origin] : buffer -> view<32xf32>
+  %values = buffer.view %value_storage[%origin] : buffer -> view<32x128xi16>
+  %zeros = vector.splat %zero : vector<4xf32>
+  %query = scf.for %j = [%start to %four step %one](%fragment = %zeros : vector<4xf32>) -> (vector<4xf32>) unroll {
+    %d = index.madd %j, %wave_width, %lane : index
+    %qv = func.call @load_value(%q, %q_base, %n, %d, %format) : (buffer, offset, index, index, i32) -> (f32)
+    %scaled = scalar.mulf %scale, %qv : f32
+    %next = vector.insert %scaled into %fragment[%j] : f32, vector<4xf32>
+    scf.yield %next : vector<4xf32>
+  }
+  %final_max, %mass, %weighted = scf.for %begin = [%start to %length step %tile](%tile_max = %neg_inf : f32, %tile_mass = %zero : f32, %tile_sum = %zero : f32) -> (f32, f32, f32) {
+    %remaining = index.sub %length, %begin : index
+    %count = index.min %remaining, %tile : index
+    // Four waves stage independent tokens. Each workitem then consumes
+    // one output feature across the tile, in the original token order.
+    scf.for %s = [%wave to %count step %four] {
+      %slot = index.assume %s [range(%s, 0, 31)] : index
+      %t = index.add %begin, %slot : index
+      %k_offset = func.call @row_offset(%t, %k_time_stride, %format) : (index, i32, i32) -> (offset)
+      %v_offset = func.call @row_offset(%t, %v_time_stride, %format) : (index, i32, i32) -> (offset)
+      %key = index.add %k_base, %k_offset : offset
+      %value_base = index.add %v_base, %v_offset : offset
+      %history = buffer.view %v[%value_base] : buffer -> view<128xi16>
+      %partial = scf.for %j = [%start to %four step %one](%dot = %zero : f32) -> (f32) unroll {
+        %d = index.madd %j, %wave_width, %lane : index
+        %qv = vector.extract %query[%j] : vector<4xf32> -> f32
+        %kv = func.call @load_value(%k, %key, %n, %d, %format) : (buffer, offset, index, index, i32) -> (f32)
+        %next = scalar.fmaf %qv, %kv, %dot : f32
+        %value = view.load %history[%d] : view<128xi16> -> i16
+        view.store %value, %values[%slot, %d] : i16, view<32x128xi16>
+        scf.yield %next : f32
+      }
+      %score = func.call @wave_sum(%partial) : (f32) -> (f32)
+      scf.if %leader {
+        view.store %score, %scores[%slot] : f32, view<32xf32>
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %last_max, %last_mass, %last_sum = scf.for %s = [%start to %count step %one](%old_max = %tile_max : f32, %old_mass = %tile_mass : f32, %old_sum = %tile_sum : f32) -> (f32, f32, f32) unroll(%four) {
+      %slot = index.assume %s [range(%s, 0, 31)] : index
+      %score = view.load %scores[%slot] : view<32xf32> -> f32
+      %visible = scalar.cmpf une, %score, %neg_inf : f32
+      %next_max, %next_mass, %carry, %weight = func.call @softmax_step(%old_max, %old_mass, %score) : (f32, f32, f32) -> (f32, f32, f32, f32)
+      %narrow = view.load %values[%slot, %tid] : view<32x128xi16> -> i16
+      %value = func.call @extend_half(%narrow, %format) : (i16, i32) -> (f32)
+      %contribution = scalar.mulf %weight, %value : f32
+      %next_sum = scalar.fmaf %carry, %old_sum, %contribution : f32
+      %max_t = scf.select %visible, %next_max, %old_max : f32
+      %mass_t = scf.select %visible, %next_mass, %old_mass : f32
+      %sum_t = scf.select %visible, %next_sum, %old_sum : f32
+      scf.yield %max_t, %mass_t, %sum_t : f32, f32, f32
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.yield %last_max, %last_mass, %last_sum : f32, f32, f32
+  }
+  %result = func.call @normalize_attention(%weighted, %mass) : (f32, f32) -> (f32)
+  func.call @store_value(%out, %out_base, %n, %tid, %result, %format) : (buffer, offset, index, index, f32, i32)
+  func.return
+}
+
+kernel.def export("attention_f16_128") @attention_f16_128(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 128 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%q: buffer, %k: buffer, %v: buffer, %out: buffer, %dims: i32, %q_tokens: i32, %kv_tokens: i32, %heads_per_kv: i32, %q_head_stride: i32, %q_time_stride: i32, %k_head_stride: i32, %k_time_stride: i32, %v_head_stride: i32, %v_time_stride: i32, %causal: i32, %scale: f32) {
+  %format = scalar.constant 1 : i32
+  func.call @attention_tiled(%q, %k, %v, %out, %dims, %q_tokens, %kv_tokens, %heads_per_kv, %q_head_stride, %q_time_stride, %k_head_stride, %k_time_stride, %v_head_stride, %v_time_stride, %causal, %scale, %format) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, f32, i32)
+  kernel.return
+}
+
+kernel.def export("attention_bf16_128") @attention_bf16_128(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 128 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%q: buffer, %k: buffer, %v: buffer, %out: buffer, %dims: i32, %q_tokens: i32, %kv_tokens: i32, %heads_per_kv: i32, %q_head_stride: i32, %q_time_stride: i32, %k_head_stride: i32, %k_time_stride: i32, %v_head_stride: i32, %v_time_stride: i32, %causal: i32, %scale: f32) {
+  %format = scalar.constant 2 : i32
+  func.call @attention_tiled(%q, %k, %v, %out, %dims, %q_tokens, %kv_tokens, %heads_per_kv, %q_head_stride, %q_time_stride, %k_head_stride, %k_time_stride, %v_head_stride, %v_time_stride, %causal, %scale, %format) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, f32, i32)
+  kernel.return
+}

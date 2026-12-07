@@ -12,6 +12,9 @@
 
 #include "mlx/backend/cpu/eval.h"
 #include "mlx/backend/gpu/eval.h"
+#ifdef MLX_BUILD_HRX
+#include "mlx/backend/hrx/quantized.h"
+#endif
 #include "mlx/fence.h"
 #include "mlx/memory.h"
 #include "mlx/ops.h"
@@ -297,82 +300,100 @@ array eval_impl(std::vector<array> outputs, bool async) {
   }
 
   std::set<Stream> open_streams;
+  auto prepare = [&](array& arr) {
+    auto stream = arr.primitive().stream();
+    open_streams.insert(stream);
+    if (async) {
+      // Lookup corresponding event
+      auto e = events.find(stream.index);
+      if (e == events.end()) {
+        e = events.emplace(stream.index, Event{stream}).first;
+      }
+      e->second.set_value(1);
+      arr.attach_event(e->second);
+      for (auto& s : arr.siblings()) {
+        s.attach_event(e->second);
+      }
+    }
+
+    for (auto& in : arr.inputs()) {
+      if (auto it = needs_fence.find(in.id()); it != needs_fence.end()) {
+        // Use fence to wait within a single eval
+        // Get the input array's stream fence and wait on the
+        // output arrays stream
+        auto& info = it->second;
+        fences.at(info.stream_index).wait(stream, in, info.value);
+      } else if (in.event().valid()) {
+        if (in.event().is_signaled()) {
+          in.detach_event();
+        } else if (in.event().stream() != stream) {
+          // Use event to wait across async eval
+          in.event().wait(stream);
+        }
+      }
+    }
+  };
+
+  auto finish = [&](array& arr) {
+    auto stream = arr.primitive().stream();
+#ifndef NDEBUG
+    // The synchronizer has no output data.
+    if (arr.id() != synchronizer.id()) {
+      check_outputs_have_data(arr);
+    }
+#endif
+
+    auto maybe_update_fence =
+        [&fences, &needs_fence, stream](const array& a) {
+          if (auto nf = needs_fence.find(a.id()); nf != needs_fence.end()) {
+            auto it = fences.find(stream.index);
+            if (it == fences.end()) {
+              it = fences.emplace(stream.index, Fence{stream}).first;
+            }
+            nf->second.value =
+                it->second.update(stream, a, nf->second.cross_device);
+          }
+        };
+
+    arr.set_status(array::Status::evaluated);
+    // TODO Maybe always want the fence coherent kernel in the same cbuf
+    // as the other kernels?
+    maybe_update_fence(arr);
+    for (auto& sib : arr.siblings()) {
+      sib.set_status(array::Status::evaluated);
+      maybe_update_fence(sib);
+    }
+    if (!arr.is_tracer()) {
+      arr.detach();
+    }
+  };
+
   try {
     while (!tape.empty()) {
       auto arr = std::move(tape.back());
       tape.pop_back();
-
-      auto stream = arr.primitive().stream();
-      open_streams.insert(stream);
-
-      if (async) {
-        // Lookup corresponding event
-        auto e = events.find(stream.index);
-        if (e == events.end()) {
-          e = events.emplace(stream.index, Event{stream}).first;
-        }
-        e->second.set_value(1);
-        arr.attach_event(e->second);
-        for (auto& s : arr.siblings()) {
-          s.attach_event(e->second);
-        }
-      }
-
-      for (auto& in : arr.inputs()) {
-        if (auto it = needs_fence.find(in.id()); it != needs_fence.end()) {
-          // Use fence to wait within a single eval
-          // Get the input array's stream fence and wait on the
-          // output arrays stream
-          auto& info = it->second;
-          fences.at(info.stream_index).wait(stream, in, info.value);
-        } else if (in.event().valid()) {
-          if (in.event().is_signaled()) {
-            in.detach_event();
-          } else if (in.event().stream() != stream) {
-            // Use event to wait across async eval
-            in.event().wait(stream);
-          }
-        }
-      }
-
+      prepare(arr);
       if (arr.primitive().device() == Device::gpu) {
+#ifdef MLX_BUILD_HRX
+        // Publish an independent output fence before importing any peer errors.
+        if (!tape.empty() && hrx::can_pair_gather_qmm(arr, tape.back()) &&
+            !needs_fence.contains(arr.id())) {
+          auto peer = std::move(tape.back());
+          tape.pop_back();
+          prepare(peer);
+          hrx::eval_gather_qmm_pair(arr, peer);
+          scheduler::wait_for_capacity(open_streams);
+          finish(arr);
+          finish(peer);
+          continue;
+        }
+#endif
         gpu::eval(arr);
       } else {
         cpu::eval(arr);
       }
-
-#ifndef NDEBUG
-      // The synchronizer has no output data.
-      if (arr.id() != synchronizer.id()) {
-        check_outputs_have_data(arr);
-      }
-#endif
-
       scheduler::wait_for_capacity(open_streams);
-
-      auto maybe_update_fence =
-          [&fences, &needs_fence, stream](const array& a) {
-            if (auto nf = needs_fence.find(a.id()); nf != needs_fence.end()) {
-              auto it = fences.find(stream.index);
-              if (it == fences.end()) {
-                it = fences.emplace(stream.index, Fence{stream}).first;
-              }
-              nf->second.value =
-                  it->second.update(stream, a, nf->second.cross_device);
-            }
-          };
-
-      arr.set_status(array::Status::evaluated);
-      // TODO Maybe always want the fence coherent kernel in the same cbuf
-      // as the other kernels?
-      maybe_update_fence(arr);
-      for (auto& sib : arr.siblings()) {
-        sib.set_status(array::Status::evaluated);
-        maybe_update_fence(sib);
-      }
-      if (!arr.is_tracer()) {
-        arr.detach();
-      }
+      finish(arr);
     }
   } catch (...) {
     // A primitive threw from inside its eval (e.g. argument validation in

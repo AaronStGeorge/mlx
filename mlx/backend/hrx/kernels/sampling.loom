@@ -1,0 +1,267 @@
+// Each reduction tile writes a partial result for one final workgroup.
+config.decl @sampling.format : %value: i32 where [range(%value, 0, 2)]
+
+func.def inline @load(%data: buffer, %n: index, %i: index) -> (f32) {
+  %format = config.get @sampling.format : i32
+  %base = index.constant 0 : offset
+  %f32_format = scalar.constant 0 : i32
+  %is_f32 = scalar.cmpi eq, %format, %f32_format : i32
+  %x = scf.if %is_f32 -> (f32) {
+    %view = buffer.view %data[%base] : buffer -> view<[%n]xf32>
+    %value = view.load %view[%i] : view<[%n]xf32> -> f32
+    scf.yield %value : f32
+  } else {
+    %f16_format = scalar.constant 1 : i32
+    %is_f16 = scalar.cmpi eq, %format, %f16_format : i32
+    %value = scf.if %is_f16 -> (f32) {
+      %view = buffer.view %data[%base] : buffer -> view<[%n]xf16>
+      %half = view.load %view[%i] : view<[%n]xf16> -> f16
+      %f = scalar.extf %half : f16 to f32
+      scf.yield %f : f32
+    } else {
+      %view = buffer.view %data[%base] : buffer -> view<[%n]xbf16>
+      %half = view.load %view[%i] : view<[%n]xbf16> -> bf16
+      %f = scalar.extf %half : bf16 to f32
+      scf.yield %f : f32
+    }
+    scf.yield %value : f32
+  }
+  func.return %x : f32
+}
+
+func.def inline @store(%out: buffer, %x: f32) {
+  %format = config.get @sampling.format : i32
+  %base = index.constant 0 : offset
+  %f32_format = scalar.constant 0 : i32
+  %is_f32 = scalar.cmpi eq, %format, %f32_format : i32
+  scf.if %is_f32 {
+    %view = buffer.view %out[%base] : buffer -> view<1xf32>
+    view.store %x, %view[0] : f32, view<1xf32>
+  } else {
+    %f16_format = scalar.constant 1 : i32
+    %is_f16 = scalar.cmpi eq, %format, %f16_format : i32
+    scf.if %is_f16 {
+      %view = buffer.view %out[%base] : buffer -> view<1xf16>
+      %half = scalar.fptrunc %x : f32 to f16
+      view.store %half, %view[0] : f16, view<1xf16>
+    } else {
+      %view = buffer.view %out[%base] : buffer -> view<1xbf16>
+      %half = scalar.fptrunc %x : f32 to bf16
+      view.store %half, %view[0] : bf16, view<1xbf16>
+    }
+  }
+  func.return
+}
+
+func.def inline @tile_bounds(%n: index) -> (index, index, index) {
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %tile = index.constant 1024 : index
+  %base = index.mul %group, %tile : index
+  %first = index.add %base, %lane : index
+  %next = index.add %base, %tile : index
+  %end = index.min %next, %n : index
+  func.return %group, %first, %end : index, index, index
+}
+
+// A monotone unsigned key lets the reduction put NaNs first, merge signed
+// zero, and choose the earliest position among all lanes with the same key.
+func.def inline @argmax_key(%x: f32) -> (i32) {
+  %zero = scalar.constant 0.0 : f32
+  %all = scalar.constant -1 : i32
+  %sign = scalar.constant -2147483648 : i32
+  %is_zero = scalar.cmpf oeq, %x, %zero : f32
+  %normalized = scf.select %is_zero, %zero, %x : f32
+  %raw = scalar.bitcast %normalized : f32 to i32
+  %zero_bits = scalar.constant 0 : i32
+  %sign_set = scalar.cmpi slt, %raw, %zero_bits : i32
+  %mask = scf.select %sign_set, %all, %sign : i32
+  %ordered = scalar.xori %raw, %mask : i32
+  %is_nan = scalar.cmpf uno, %x, %x : f32
+  %key = scf.select %is_nan, %all, %ordered : i32
+  func.return %key : i32
+}
+
+func.def inline @argmax_reduce(%key: i32, %index: i32) -> (i32, i32) {
+  %largest = kernel.workgroup.reduce<maxui> %key : i32
+  %equal = scalar.cmpi eq, %key, %largest : i32
+  %last = scalar.constant -1 : i32
+  %candidate = scf.select %equal, %index, %last : i32
+  %winner = kernel.workgroup.reduce<minui> %candidate : i32
+  func.return %largest, %winner : i32, i32
+}
+
+kernel.def export("argmax_tiles") @argmax_tiles(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%data: buffer, %keys: buffer, %indices: buffer, %count: i32) {
+  %raw_n = index.cast %count : i32 to index
+  %n = index.assume %raw_n [range(%raw_n, 1, 262144)] : index
+  %group, %first, %end = func.call @tile_bounds(%n) : (index) -> (index, index, index)
+  %width = kernel.workgroup.size<x> : index
+  %lowest = scalar.constant 0 : i32
+  %last = scalar.constant -1 : i32
+  %key, %position = scf.for %i = [%first to %end step %width](%best = %lowest : i32, %index = %last : i32) -> (i32, i32) {
+    %slot = index.assume %i [lt(%i, %n)] : index
+    %x = func.call @load(%data, %n, %slot) : (buffer, index, index) -> (f32)
+    %value = func.call @argmax_key(%x) : (f32) -> (i32)
+    %current = index.cast %i : index to i32
+    %higher = scalar.cmpi ugt, %value, %best : i32
+    %next_key = scf.select %higher, %value, %best : i32
+    %next_index = scf.select %higher, %current, %index : i32
+    scf.yield %next_key, %next_index : i32, i32
+  }
+  %largest, %winner = func.call @argmax_reduce(%key, %position) : (i32, i32) -> (i32, i32)
+  %lane = kernel.workitem.id<x> : index
+  %zero = index.constant 0 : index
+  %leader = index.cmp eq, %lane, %zero : index
+  scf.if %leader {
+    %base = index.constant 0 : offset
+    %groups = kernel.workgroup.count<x> : index
+    %key_view = buffer.view %keys[%base] : buffer -> view<[%groups]xi32>
+    %index_view = buffer.view %indices[%base] : buffer -> view<[%groups]xi32>
+    %slot = index.assume %group [lt(%group, %groups)] : index
+    view.store %largest, %key_view[%slot] : i32, view<[%groups]xi32>
+    view.store %winner, %index_view[%slot] : i32, view<[%groups]xi32>
+  }
+  kernel.return
+}
+
+kernel.def export("argmax_finish") @argmax_finish() {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%keys: buffer, %indices: buffer, %out: buffer, %tiles: i32) {
+  %raw_n = index.cast %tiles : i32 to index
+  %n = index.assume %raw_n [range(%raw_n, 1, 256)] : index
+  %base = index.constant 0 : offset
+  %lane = kernel.workitem.id<x> : index
+  %live = index.cmp ult, %lane, %n : index
+  %key, %position = scf.if %live -> (i32, i32) {
+    %slot = index.assume %lane [lt(%lane, %n)] : index
+    %key_view = buffer.view %keys[%base] : buffer -> view<[%n]xi32>
+    %index_view = buffer.view %indices[%base] : buffer -> view<[%n]xi32>
+    %v = view.load %key_view[%slot] : view<[%n]xi32> -> i32
+    %i = view.load %index_view[%slot] : view<[%n]xi32> -> i32
+    scf.yield %v, %i : i32, i32
+  } else {
+    %lowest = scalar.constant 0 : i32
+    %last = scalar.constant -1 : i32
+    scf.yield %lowest, %last : i32, i32
+  }
+  %largest, %winner = func.call @argmax_reduce(%key, %position) : (i32, i32) -> (i32, i32)
+  %zero = index.constant 0 : index
+  %leader = index.cmp eq, %lane, %zero : index
+  scf.if %leader {
+    %output = buffer.view %out[%base] : buffer -> view<1xi32>
+    view.store %winner, %output[0] : i32, view<1xi32>
+  }
+  kernel.return
+}
+
+func.def inline @exp_difference(%x: f32, %high: f32) -> (f32) {
+  %log2e = scalar.constant 1.4426950408889634 : f32
+  %diff = scalar.subf %x, %high : f32
+  %scaled = scalar.mulf %diff, %log2e : f32
+  %result = scalar.exp2f<afn> %scaled : f32
+  func.return %result : f32
+}
+
+kernel.def export("logsumexp_tiles") @logsumexp_tiles(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%data: buffer, %highs: buffer, %sums: buffer, %count: i32) {
+  %raw_n = index.cast %count : i32 to index
+  %n = index.assume %raw_n [range(%raw_n, 1, 262144)] : index
+  %group, %first, %end = func.call @tile_bounds(%n) : (index) -> (index, index, index)
+  %width = kernel.workgroup.size<x> : index
+  %negative_inf = scalar.constant -inf : f32
+  %zero = scalar.constant 0.0 : f32
+  %local_high = scf.for %i = [%first to %end step %width](%best = %negative_inf : f32) -> (f32) {
+    %slot = index.assume %i [lt(%i, %n)] : index
+    %x = func.call @load(%data, %n, %slot) : (buffer, index, index) -> (f32)
+    %next = scalar.maximumf %best, %x : f32
+    scf.yield %next : f32
+  }
+  %high = kernel.workgroup.reduce<maximumf> %local_high : f32
+  %inf = scalar.constant inf : f32
+  %abs_high = scalar.absf %high : f32
+  %finite = scalar.cmpf olt, %abs_high, %inf : f32
+  %local_sum = scf.if %finite -> (f32) {
+    %sum = scf.for %i = [%first to %end step %width](%acc = %zero : f32) -> (f32) {
+      %slot = index.assume %i [lt(%i, %n)] : index
+      %x = func.call @load(%data, %n, %slot) : (buffer, index, index) -> (f32)
+      %term = func.call @exp_difference(%x, %high) : (f32, f32) -> (f32)
+      %next = scalar.addf %acc, %term : f32
+      scf.yield %next : f32
+    }
+    scf.yield %sum : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  %sum = kernel.workgroup.reduce<addf> %local_sum : f32
+  %lane = kernel.workitem.id<x> : index
+  %first_lane = index.constant 0 : index
+  %leader = index.cmp eq, %lane, %first_lane : index
+  scf.if %leader {
+    %base = index.constant 0 : offset
+    %groups = kernel.workgroup.count<x> : index
+    %max_view = buffer.view %highs[%base] : buffer -> view<[%groups]xf32>
+    %sum_view = buffer.view %sums[%base] : buffer -> view<[%groups]xf32>
+    %slot = index.assume %group [lt(%group, %groups)] : index
+    view.store %high, %max_view[%slot] : f32, view<[%groups]xf32>
+    view.store %sum, %sum_view[%slot] : f32, view<[%groups]xf32>
+  }
+  kernel.return
+}
+
+kernel.def export("logsumexp_finish") @logsumexp_finish() {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%highs: buffer, %sums: buffer, %out: buffer, %tiles: i32) {
+  %raw_n = index.cast %tiles : i32 to index
+  %n = index.assume %raw_n [range(%raw_n, 1, 256)] : index
+  %base = index.constant 0 : offset
+  %lane = kernel.workitem.id<x> : index
+  %live = index.cmp ult, %lane, %n : index
+  %negative_inf = scalar.constant -inf : f32
+  %zero = scalar.constant 0.0 : f32
+  %tile_high, %tile_sum = scf.if %live -> (f32, f32) {
+    %slot = index.assume %lane [lt(%lane, %n)] : index
+    %max_view = buffer.view %highs[%base] : buffer -> view<[%n]xf32>
+    %sum_view = buffer.view %sums[%base] : buffer -> view<[%n]xf32>
+    %m = view.load %max_view[%slot] : view<[%n]xf32> -> f32
+    %s = view.load %sum_view[%slot] : view<[%n]xf32> -> f32
+    scf.yield %m, %s : f32, f32
+  } else {
+    scf.yield %negative_inf, %zero : f32, f32
+  }
+  %high = kernel.workgroup.reduce<maximumf> %tile_high : f32
+  %inf = scalar.constant inf : f32
+  %abs_high = scalar.absf %high : f32
+  %finite = scalar.cmpf olt, %abs_high, %inf : f32
+  %term = scf.if %finite -> (f32) {
+    %scale = func.call @exp_difference(%tile_high, %high) : (f32, f32) -> (f32)
+    %v = scalar.mulf %tile_sum, %scale : f32
+    scf.yield %v : f32
+  } else {
+    scf.yield %zero : f32
+  }
+  %sum = kernel.workgroup.reduce<addf> %term : f32
+  %first_lane = index.constant 0 : index
+  %leader = index.cmp eq, %lane, %first_lane : index
+  scf.if %leader {
+    %value = scf.if %finite -> (f32) {
+      %log = scalar.logf<afn> %sum : f32
+      %shifted = scalar.addf %log, %high : f32
+      scf.yield %shifted : f32
+    } else {
+      scf.yield %high : f32
+    }
+    func.call @store(%out, %value) : (buffer, f32)
+  }
+  kernel.return
+}

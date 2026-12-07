@@ -6,6 +6,10 @@
 #include "mlx/backend/gpu/device_info.h"
 #include "mlx/backend/gpu/eval.h"
 
+#ifdef MLX_BUILD_HRX
+#include "mlx/backend/hrx/runtime.h"
+#endif
+
 #include <array>
 #include <map>
 #include <optional>
@@ -40,6 +44,9 @@ auto& thread_local_streams() {
 
 Stream default_stream(Device d) {
   if (!gpu::is_available() && d.type == Device::gpu) {
+#ifdef MLX_BUILD_HRX
+    hrx::require_available();
+#endif
     throw std::invalid_argument(
         "[default_stream] Cannot get gpu stream without gpu backend.");
   }

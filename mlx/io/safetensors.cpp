@@ -119,7 +119,11 @@ SafetensorsLoad load_safetensors(
     throw std::runtime_error(msg.str());
   }
 
+#ifdef MLX_BUILD_HRX
+  auto stream = to_stream(s);
+#else
   auto stream = cu::is_available() ? to_stream(s) : to_stream(s, Device::cpu);
+#endif
 
   uint64_t jsonHeaderLength = 0;
   // This is the same limit as in the original Rust Safetensors code.

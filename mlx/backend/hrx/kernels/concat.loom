@@ -1,0 +1,73 @@
+func.def inline @concat_destination(%i: i32, %input_span: i32, %output_span: i32, %output_offset: i32, %element_bytes: offset) -> (offset) {
+  %outer = scalar.divui %i, %input_span : i32
+  %column = scalar.remui %i, %input_span : i32
+  %row_start = scalar.muli %outer, %output_span : i32
+  %start = scalar.addi %row_start, %output_offset : i32
+  %element = scalar.addi %start, %column : i32
+  %element64 = scalar.extui %element : i32 to i64
+  %at = index.cast %element64 : i64 to index
+  %bytes = index.scale %at, %element_bytes : index, offset -> offset
+  func.return %bytes : offset
+}
+
+kernel.def export("concat_32") @concat_32(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%input: buffer, %output: buffer, %count: i32, %input_span: i32, %output_span: i32, %output_offset: i32) {
+  %start = kernel.workitem.dispatch.id<x> : index
+  %groups = kernel.workgroup.count<x> : index
+  %width = kernel.workgroup.size<x> : index
+  %step = index.mul %groups, %width : index
+  %count64 = scalar.extui %count : i32 to i64
+  %n = index.cast %count64 : i64 to index
+  scf.for %i = [%start to %n step %step] {
+    %i32 = index.cast %i : index to i32
+    %base = index.constant 0 : offset
+    %element_bytes = index.constant 4 : offset
+    %dest = func.call @concat_destination(%i32, %input_span, %output_span, %output_offset, %element_bytes) : (i32, i32, i32, i32, offset) -> (offset)
+    %src_view = buffer.view %input[%base] : buffer -> view<[%n]xi32>
+    %dst_view = buffer.view %output[%dest] : buffer -> view<1xi32>
+    %value = view.load %src_view[%i] : view<[%n]xi32> -> i32
+    view.store %value, %dst_view[0] : i32, view<1xi32>
+  }
+  kernel.return
+}
+
+kernel.def export("concat_16") @concat_16(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%input: buffer, %output: buffer, %count: i32, %input_span: i32, %output_span: i32, %output_offset: i32) {
+  %start = kernel.workitem.dispatch.id<x> : index
+  %groups = kernel.workgroup.count<x> : index
+  %width = kernel.workgroup.size<x> : index
+  %step = index.mul %groups, %width : index
+  %count64 = scalar.extui %count : i32 to i64
+  %n = index.cast %count64 : i64 to index
+  scf.for %i = [%start to %n step %step] {
+    %i32 = index.cast %i : index to i32
+    %base = index.constant 0 : offset
+    %element_bytes = index.constant 2 : offset
+    %dest = func.call @concat_destination(%i32, %input_span, %output_span, %output_offset, %element_bytes) : (i32, i32, i32, i32, offset) -> (offset)
+    %src_view = buffer.view %input[%base] : buffer -> view<[%n]xi16>
+    %dst_view = buffer.view %output[%dest] : buffer -> view<1xi16>
+    %value = view.load %src_view[%i] : view<[%n]xi16> -> i16
+    view.store %value, %dst_view[0] : i16, view<1xi16>
+  }
+  kernel.return
+}
+
+check.case public @concat_16_offset {
+  %groups = check.literal value(1) : index
+  %count = check.literal value(4) : i32
+  %span = check.literal value(2) : i32
+  %out_span = check.literal value(3) : i32
+  %offset = check.literal value(1) : i32
+  %src = check.generate.iota offset(1) step(1) period(2) : tensor<4xi16>
+  %dst = check.generate.fill value(0) : tensor<6xi16>
+  %expected = check.generate.iota offset(0) step(1) period(3) : tensor<6xi16>
+  kernel.launch @concat_16[%groups](%src, %dst, %count, %span, %out_span, %offset) : [index](tensor<4xi16>, tensor<6xi16>, i32, i32, i32, i32)
+  check.expect.bitwise actual(%dst) expected(%expected) : tensor<6xi16>
+  check.return
+}

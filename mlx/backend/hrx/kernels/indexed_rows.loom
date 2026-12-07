@@ -1,0 +1,167 @@
+func.def inline @gather_source(%indices: buffer, %i: i32, %rows: i32, %columns: i32, %signed_indices: i32) -> (i1, i64) {
+  %slot = scalar.divui %i, %columns : i32
+  %slot64 = scalar.extui %slot : i32 to i64
+  %slot_index = index.cast %slot64 : i64 to index
+  %index_bytes = index.constant 4 : offset
+  %at = index.scale %slot_index, %index_bytes : index, offset -> offset
+  %selection = buffer.view %indices[%at] : buffer -> view<1xi32>
+  %raw = view.load %selection[0] : view<1xi32> -> i32
+  %zero = scalar.constant 0 : i32
+  %signed = scalar.cmpi ne, %signed_indices, %zero : i32
+  %negative = scalar.cmpi slt, %raw, %zero : i32
+  %wrap = scalar.andi %signed, %negative : i1
+  %from_end = scalar.addi %raw, %rows : i32
+  %row = scf.select %wrap, %from_end, %raw : i32
+  %valid = scalar.cmpi ult, %row, %rows : i32
+
+  %column = scalar.remui %i, %columns : i32
+  // A small gather can still address a table larger than 4 GiB.
+  %row64 = scalar.extui %row : i32 to i64
+  %columns64 = scalar.extui %columns : i32 to i64
+  %column64 = scalar.extui %column : i32 to i64
+  %start = scalar.muli %row64, %columns64 : i64
+  %element = scalar.addi %start, %column64 : i64
+  func.return %valid, %element : i1, i64
+}
+
+kernel.def export("gather_rows_16") @gather_rows_16(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%table: buffer, %indices: buffer, %output: buffer, %count: i32, %rows: i32, %columns: i32, %signed_indices: i32) {
+  %start = kernel.workitem.dispatch.id<x> : index
+  %groups = kernel.workgroup.count<x> : index
+  %width = kernel.workgroup.size<x> : index
+  %step = index.mul %groups, %width : index
+  %count64 = scalar.extui %count : i32 to i64
+  %n = index.cast %count64 : i64 to index
+  scf.for %i = [%start to %n step %step] {
+    %i32 = index.cast %i : index to i32
+    %valid, %source = func.call @gather_source(%indices, %i32, %rows, %columns, %signed_indices) : (buffer, i32, i32, i32, i32) -> (i1, i64)
+    %value = scf.if %valid -> (i16) {
+      %shift = scalar.constant 1 : i64
+      %bytes = scalar.shli %source, %shift : i64
+      %address = scalar.assume %bytes [range(%bytes, 0, 9223372036854775807)] : i64
+      %at = index.cast %address : i64 to offset
+      %entry = buffer.view %table[%at] : buffer -> view<1xi16>
+      %v = view.load %entry[0] : view<1xi16> -> i16
+      scf.yield %v : i16
+    } else {
+      %zero = scalar.constant 0 : i16
+      scf.yield %zero : i16
+    }
+    %base = index.constant 0 : offset
+    %out = buffer.view %output[%base] : buffer -> view<[%n]xi16>
+    view.store %value, %out[%i] : i16, view<[%n]xi16>
+  }
+  kernel.return
+}
+
+kernel.def export("gather_rows_32") @gather_rows_32(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%table: buffer, %indices: buffer, %output: buffer, %count: i32, %rows: i32, %columns: i32, %signed_indices: i32) {
+  %start = kernel.workitem.dispatch.id<x> : index
+  %groups = kernel.workgroup.count<x> : index
+  %width = kernel.workgroup.size<x> : index
+  %step = index.mul %groups, %width : index
+  %count64 = scalar.extui %count : i32 to i64
+  %n = index.cast %count64 : i64 to index
+  scf.for %i = [%start to %n step %step] {
+    %i32 = index.cast %i : index to i32
+    %valid, %source = func.call @gather_source(%indices, %i32, %rows, %columns, %signed_indices) : (buffer, i32, i32, i32, i32) -> (i1, i64)
+    %value = scf.if %valid -> (i32) {
+      %shift = scalar.constant 2 : i64
+      %bytes = scalar.shli %source, %shift : i64
+      %address = scalar.assume %bytes [range(%bytes, 0, 9223372036854775807)] : i64
+      %at = index.cast %address : i64 to offset
+      %entry = buffer.view %table[%at] : buffer -> view<1xi32>
+      %v = view.load %entry[0] : view<1xi32> -> i32
+      scf.yield %v : i32
+    } else {
+      %zero = scalar.constant 0 : i32
+      scf.yield %zero : i32
+    }
+    %base = index.constant 0 : offset
+    %out = buffer.view %output[%base] : buffer -> view<[%n]xi32>
+    view.store %value, %out[%i] : i32, view<[%n]xi32>
+  }
+  kernel.return
+}
+
+kernel.def export("fill_scalar") @fill_scalar(%groups: index) {
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%width, %one, %one) : index
+} launch(%value: buffer, %output: buffer, %count: i32, %bytes: i32) {
+  %start = kernel.workitem.dispatch.id<x> : index
+  %groups = kernel.workgroup.count<x> : index
+  %width = kernel.workgroup.size<x> : index
+  %step = index.mul %groups, %width : index
+  %count64 = scalar.extui %count : i32 to i64
+  %n = index.cast %count64 : i64 to index
+  scf.for %i = [%start to %n step %step] {
+    %base = index.constant 0 : offset
+    %width = index.cast %bytes : i32 to index
+    scf.switch %width {
+      case 1 {
+        %src8 = buffer.view %value[%base] : buffer -> view<1xi8>
+        %dst8 = buffer.view %output[%base] : buffer -> view<[%n]xi8>
+        %word8 = view.load %src8[0] : view<1xi8> -> i8
+        view.store %word8, %dst8[%i] : i8, view<[%n]xi8>
+      }
+      case 2 {
+        %src16 = buffer.view %value[%base] : buffer -> view<1xi16>
+        %dst16 = buffer.view %output[%base] : buffer -> view<[%n]xi16>
+        %word16 = view.load %src16[0] : view<1xi16> -> i16
+        view.store %word16, %dst16[%i] : i16, view<[%n]xi16>
+      }
+      case 4 {
+        %src32 = buffer.view %value[%base] : buffer -> view<1xi32>
+        %dst32 = buffer.view %output[%base] : buffer -> view<[%n]xi32>
+        %word32 = view.load %src32[0] : view<1xi32> -> i32
+        view.store %word32, %dst32[%i] : i32, view<[%n]xi32>
+      }
+      case 8 {
+        %src64 = buffer.view %value[%base] : buffer -> view<1xi64>
+        %dst64 = buffer.view %output[%base] : buffer -> view<[%n]xi64>
+        %word64 = view.load %src64[0] : view<1xi64> -> i64
+        view.store %word64, %dst64[%i] : i64, view<[%n]xi64>
+      }
+      default {
+      }
+    }
+  }
+  kernel.return
+}
+
+check.case public @gather_negative_rows {
+  %groups = check.literal value(1) : index
+  %count = check.literal value(4) : i32
+  %rows = check.literal value(3) : i32
+  %one = check.literal value(1) : i32
+  %table = check.generate.iota offset(1) step(1) : tensor<3xi32>
+  %ids = check.generate.iota offset(-1) step(-1) : tensor<4xi32>
+  %dst = check.generate.fill value(-1) : tensor<4xi32>
+  %expected = check.generate.iota offset(3) step(-1) : tensor<4xi32>
+  kernel.launch @gather_rows_32[%groups](%table, %ids, %dst, %count, %rows, %one, %one) : [index](tensor<3xi32>, tensor<4xi32>, tensor<4xi32>, i32, i32, i32, i32)
+  check.expect.bitwise actual(%dst) expected(%expected) : tensor<4xi32>
+  check.return
+}
+
+check.case public @fill_scalar_wide_tail {
+  %groups = check.literal value(1) : index
+  %count = check.literal value(257) : i32
+  %bytes = check.literal value(8) : i32
+  %value = check.generate.fill value(4294967297) : tensor<1xi64>
+  %dst = check.generate.fill value(0) : tensor<258xi64>
+  kernel.launch @fill_scalar[%groups](%value, %dst, %count, %bytes) : [index](tensor<1xi64>, tensor<258xi64>, i32, i32)
+  %filled = check.tensor.view %dst offset(0) : tensor<258xi64> -> tensor<257xi64>
+  %tail = check.tensor.view %dst offset(2056) : tensor<258xi64> -> tensor<1xi64>
+  %expected = check.generate.fill value(4294967297) : tensor<257xi64>
+  %zero = check.generate.fill value(0) : tensor<1xi64>
+  check.expect.bitwise actual(%filled) expected(%expected) : tensor<257xi64>
+  check.expect.bitwise actual(%tail) expected(%zero) : tensor<1xi64>
+  check.return
+}
